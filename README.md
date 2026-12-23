@@ -2,9 +2,9 @@
 
 RoyalBank is a Vault-backed bank plugin for Paper 26.2 or newer with upgradeable account tiers, configurable GUI menus, SQLite storage, daily interest, transaction history, optional EcoItems-style upgrade costs, optional PlaceholderAPI placeholders, and bStats.
 
-Part of a suite with [RoyalAuctions](https://github.com/joogiebear/RoyalAuctions),
-[RoyalBazaar](https://github.com/joogiebear/RoyalBazaar) and
-[EconGuard](https://github.com/joogiebear/EconGuard). Each works standalone.
+Part of a suite with [RoyalAuctions](https://github.com/RoyalMCPlugins/RoyalAuctions),
+[RoyalBazaar](https://github.com/RoyalMCPlugins/RoyalBazaar) and
+[EconGuard](https://github.com/RoyalMCPlugins/EconGuard). Each works standalone.
 
 ## Requirements
 
@@ -183,7 +183,7 @@ and add friction (limits/cooldown/tax) to player-to-player transfers in your eco
 
 ## EconGuard integration
 
-If [EconGuard](https://github.com/joogiebear/EconGuard) is installed, RoyalBank reports deposits,
+If [EconGuard](https://github.com/RoyalMCPlugins/EconGuard) is installed, RoyalBank reports deposits,
 withdrawals, transfers, coop bank deposits and withdrawals, interest and the first-deposit bonus to the
 shared ledger (`bank` source), and `/eg history <player>` shows them alongside that player's auction and
 shop activity. There is nothing to enable, and RoyalBank behaves identically without it.
