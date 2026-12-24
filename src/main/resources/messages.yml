@@ -42,7 +42,7 @@ admin:
     - "&7/bank admin addbalance <player> <amount>"
     - "&7/bank admin removebalance <player> <amount>"
     - "&7/bank admin setlevel <player> <level>"
-    - "&7/bank admin reset <player>"
+    - "&7/bank admin reset <player> [confirm]"
     - "&7/bank admin transactions <player>"
     - "&7/bank admin backup"
     - "&7/bank admin flags [clear]"
@@ -70,6 +70,8 @@ admin:
   flags-empty: "&aNo anti-abuse flags. All clear."
   flags-header: "&eAnti-abuse flags ({count}): &7clear with /bank admin flags clear"
   flags-line: "&c• &e{player} &7- {reason} &8({minutes}m ago)"
+  # /bank admin reset asks players (not the console) to repeat the command with "confirm".
+  reset-confirm: "&eThis empties {player}'s bank (&f{balance}&e) and resets its level. Type &f/bank admin reset {player} confirm"
   # Results of the admin balance, level and reset commands.
   result:
     invalid-amount: "&cInvalid balance amount."
@@ -200,6 +202,8 @@ info:
 format:
   # %royalbank_interest_time% and the menus' %interest_time% when interest can be claimed.
   ready-now: "Ready now"
+  # Same place, when the money has not been in the bank for a full period: the first claim only starts it.
+  not-earning-yet: "After the next claim"
   duration-hours: "{hours}h {minutes}m"
   duration-minutes: "{minutes}m"
   # Upgrade item costs, e.g. "64x Gold Block, 1x Palatial Bank Core".
@@ -241,6 +245,8 @@ notes:
   interest-to-purse: "Daily interest to purse"
   # The interest could not be paid to the purse, so the claim was undone.
   interest-reverted: "Daily interest to purse not paid"
+  # Wraps every admin note below. {staff} is who ran the command.
+  admin-by: "{note} by {staff}"
   admin-set-balance: "Admin set balance"
   admin-set-balance-capped: "Admin set balance (capped at level max, discarded {discarded})"
   admin-add-balance: "Admin added balance"

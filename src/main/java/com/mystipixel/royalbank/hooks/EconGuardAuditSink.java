@@ -27,4 +27,10 @@ public final class EconGuardAuditSink implements AuditSink {
         econGuard.record(uuid, username, SOURCE_BANK, action, amount, incoming, newBalance,
                 counterparty, counterpartyName, null, null);
     }
+
+    @Override
+    public void recordAdmin(UUID uuid, String username, String action, double oldBalance, double newBalance, String staff) {
+        econGuard.record(uuid, username, SOURCE_BANK, action, Math.abs(newBalance - oldBalance), newBalance > oldBalance,
+                newBalance, null, null, null, "by " + staff);
+    }
 }

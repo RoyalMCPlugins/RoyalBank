@@ -10,4 +10,8 @@ import java.util.UUID;
 public interface AuditSink {
     void record(UUID uuid, String username, String action, double amount, double oldBalance, double newBalance,
                 boolean incoming, UUID counterparty, String counterpartyName);
+
+    /** A change made by staff with /bank admin. Not a player's own doing, so it never counts as suspicious growth. */
+    default void recordAdmin(UUID uuid, String username, String action, double oldBalance, double newBalance, String staff) {
+    }
 }

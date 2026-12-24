@@ -50,7 +50,7 @@ Admin commands:
 /bank admin addbalance <player> <amount>
 /bank admin removebalance <player> <amount>
 /bank admin setlevel <player> <level>
-/bank admin reset <player>
+/bank admin reset <player> [confirm]
 /bank admin transactions <player>
 /bank admin backup
 /bank admin flags [clear]
