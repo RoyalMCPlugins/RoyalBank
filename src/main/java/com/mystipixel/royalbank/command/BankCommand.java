@@ -294,7 +294,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (amount == null) {
             return;
         }
-        reply(sender, bankService.setBalance(target, amount));
+        reply(sender, bankService.setBalance(target, amount, sender.getName()));
     }
 
     private void handleAdminAddBalance(CommandSender sender, String[] args) {
@@ -306,7 +306,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (amount == null) {
             return;
         }
-        reply(sender, bankService.addBalance(target, amount));
+        reply(sender, bankService.addBalance(target, amount, sender.getName()));
     }
 
     private void handleAdminRemoveBalance(CommandSender sender, String[] args) {
@@ -318,7 +318,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (amount == null) {
             return;
         }
-        reply(sender, bankService.removeBalance(target, amount));
+        reply(sender, bankService.removeBalance(target, amount, sender.getName()));
     }
 
     private void handleAdminSetLevel(CommandSender sender, String[] args) {
@@ -331,7 +331,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             return;
         }
         try {
-            reply(sender, bankService.setLevel(target, Integer.parseInt(args[3])));
+            reply(sender, bankService.setLevel(target, Integer.parseInt(args[3]), sender.getName()));
         } catch (NumberFormatException exception) {
             messages.send(sender, "admin.level-number");
         }
@@ -342,7 +342,15 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (target == null) {
             return;
         }
-        reply(sender, bankService.resetAccount(target));
+        // the console and command blocks run it at once, as scripts expect
+        if (sender instanceof Player && (args.length < 4 || !args[3].equalsIgnoreCase("confirm"))) {
+            bankService.adminAccount(target).whenComplete((account, failure) -> messages.send(sender,
+                    failure == null ? "admin.reset-confirm" : "admin.account-unavailable",
+                    "player", String.valueOf(target.getName()),
+                    "balance", failure == null ? bankService.money(account.balance()) : ""));
+            return;
+        }
+        reply(sender, bankService.resetAccount(target, sender.getName()));
     }
 
     private void handleAdminTransactions(CommandSender sender, String[] args) {
@@ -536,6 +544,9 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length == 3 && args[0].equalsIgnoreCase("transfer")) {
             return filter(Arrays.asList("1000", "100000", "1m", "10m", "100m"), args[2]);
+        }
+        if (args.length == 4 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("reset") && sender.hasPermission("royalbank.admin")) {
+            return filter(Collections.singletonList("confirm"), args[3]);
         }
         if (args.length == 4 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("setlevel")) {
             return filter(levelManager.getOrderedLevelNumbers().stream().map(String::valueOf).toList(), args[3]);

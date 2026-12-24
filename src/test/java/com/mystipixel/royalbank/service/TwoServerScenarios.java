@@ -305,7 +305,7 @@ abstract class TwoServerScenarios {
         wallets.set(steve.getUniqueId(), 50.0);
         b.run(b.service.loadAccount(steve));
 
-        assertTrue(a.run(a.service.addBalance(steve, 1_000.0)).success());
+        assertTrue(a.run(a.service.addBalance(steve, 1_000.0, "Admin")).success());
         assertTrue(b.run(b.service.deposit(steve, 10.0)).success());
 
         assertEquals(1_110.0, a.stored(steve.getUniqueId()).balance(), 1e-9);
@@ -548,8 +548,8 @@ abstract class TwoServerScenarios {
         a.run(a.service.loadAccount(steve));
         a.poll();
 
-        assertTrue(b.run(b.service.addBalance(steve, 1_000.0)).success());
-        assertTrue(b.run(b.service.setLevel(steve, 2)).success());
+        assertTrue(b.run(b.service.addBalance(steve, 1_000.0, "Admin")).success());
+        assertTrue(b.run(b.service.setLevel(steve, 2, "Admin")).success());
 
         assertEquals(Set.of(steve.getUniqueId()), a.poll());
         BankAccount cached = a.service.getCachedAccount(steve.getUniqueId()).orElseThrow();
@@ -578,7 +578,7 @@ abstract class TwoServerScenarios {
         wallets.set(steve.getUniqueId(), 500.0);
         a.run(a.service.loadAccount(steve));
         a.poll();
-        assertTrue(b.run(b.service.addBalance(steve, 1_000.0)).success());
+        assertTrue(b.run(b.service.addBalance(steve, 1_000.0, "Admin")).success());
 
         // the poll notices B's change and A's main thread asks for the row, which the database thread reads
         assertEquals(Set.of(steve.getUniqueId()), a.refresher.poll().join());
@@ -597,7 +597,7 @@ abstract class TwoServerScenarios {
         Player steve = account("Steve", 100.0);
         a.run(a.service.loadAccount(steve));
         a.poll();
-        assertTrue(b.run(b.service.addBalance(steve, 1_000.0)).success());
+        assertTrue(b.run(b.service.addBalance(steve, 1_000.0, "Admin")).success());
 
         a.refresher.poll().join();
         a.service.unloadAccount(steve.getUniqueId());

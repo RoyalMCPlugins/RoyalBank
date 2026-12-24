@@ -1,7 +1,7 @@
 # Shared accounts: coop balances owned by an id rather than a player, used through the RoyalBankAPI
 # (e.g. RoyalSkyblock coop banks).
 shared-accounts:
-  # Maximum a single shared account can hold. -1 = unlimited.
+  # Maximum a single shared account can hold, below its level's max-balance. -1 = only the level's limit.
   max-balance: -1.0
 
 settings:
@@ -19,6 +19,9 @@ settings:
   first-deposit-bonus:
     enabled: true
     amount: 10.0
+    # Hours of playtime a player needs for the bonus, so new alts can't collect it and transfer it on. Until
+    # then deposits work as usual and the bonus waits for a later one. 0 = off.
+    min-playtime-hours: 0.0
   # Cap on each interest claim (one per interest-cooldown-hours). Negative amount = no global cap.
   max-daily-interest:
     enabled: true

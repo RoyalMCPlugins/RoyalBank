@@ -1,6 +1,7 @@
 package com.mystipixel.royalbank.service;
 
 import com.mystipixel.royalbank.config.BankLevel;
+import com.mystipixel.royalbank.config.InterestTranche;
 import com.mystipixel.royalbank.config.LevelManager;
 import com.mystipixel.royalbank.data.BankAccount;
 import com.mystipixel.royalbank.data.BankDatabase;
@@ -11,6 +12,7 @@ import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.Statistic;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -22,6 +24,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,6 +33,8 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
@@ -55,6 +60,7 @@ class BankServiceFixesTest {
     private BankDatabase database;
     private Economy economy;
     private VaultHook vault;
+    private YamlConfiguration config;
     private LevelManager levels;
     private Player player;
     private final TestThreads threads = new TestThreads("Bank-Fixes-Test");
@@ -65,7 +71,7 @@ class BankServiceFixesTest {
         bukkit = mockStatic(Bukkit.class);
         messages = TestMessages.bundled(dataFolder);
         JavaPlugin plugin = mock(JavaPlugin.class);
-        YamlConfiguration config = TestMessages.bundledConfig();
+        config = TestMessages.bundledConfig();
         config.set("settings.upgrade-unlock-combined-balance", 0.0);
         when(plugin.getConfig()).thenReturn(config);
         when(plugin.getDataFolder()).thenReturn(dataFolder.toFile());
@@ -195,5 +201,89 @@ class BankServiceFixesTest {
         assertTrue(run(service.deposit(player, 10.9)).success());
         verify(economy).withdrawPlayer(player, 10.0);
         assertEquals(10.75, database.getAccount(player.getUniqueId()).orElseThrow().balance(), 1e-9);
+    }
+
+    private void economyAcceptsEverything() {
+        EconomyResponse ok = new EconomyResponse(0, 0, EconomyResponse.ResponseType.SUCCESS, null);
+        when(economy.has(any(Player.class), anyDouble())).thenReturn(true);
+        when(economy.withdrawPlayer(any(Player.class), anyDouble())).thenReturn(ok);
+        when(economy.depositPlayer(any(Player.class), anyDouble())).thenReturn(ok);
+    }
+
+    @Test
+    void theFirstDepositBonusWaitsForThePlaytime() {
+        economyAcceptsEverything();
+        config.set("settings.first-deposit-bonus.min-playtime-hours", 2.0);
+        when(player.getStatistic(Statistic.PLAY_ONE_MINUTE)).thenReturn(20 * 3600);
+        assertEquals("deposit.success", run(service.deposit(player, 5.0)).key());
+        when(player.getStatistic(Statistic.PLAY_ONE_MINUTE)).thenReturn(20 * 3600 * 2);
+        assertEquals("deposit.success-bonus", run(service.deposit(player, 5.0)).key());
+        assertEquals("deposit.success", run(service.deposit(player, 5.0)).key());
+        assertEquals(25.0, database.getAccount(player.getUniqueId()).orElseThrow().balance());
+    }
+
+    @Test
+    void aSharedAccountStopsAtItsConfiguredLimit() {
+        economyAcceptsEverything();
+        config.set("shared-accounts.max-balance", 100.0);
+        UUID coop = UUID.randomUUID();
+        assertNull(run(service.accountDepositAsync(player, coop, "Coop", 80.0)));
+        assertNull(run(service.accountDepositAsync(player, coop, "Coop", 80.0)));
+        verify(economy).withdrawPlayer(player, 20.0);
+        assertEquals(100.0, database.getAccount(coop).orElseThrow().balance());
+        assertEquals(messages.get("account.deposit.bank-full"), run(service.accountDepositAsync(player, coop, "Coop", 1.0)));
+        assertEquals(100.0, run(service.getAccountViewAsync(coop, "Coop")).maxBalance());
+    }
+
+    @Test
+    void anOfflineRecipientsPlaytimeIsReadOffTheMainThread() {
+        config.set("settings.transfer.min-playtime-hours", 1.0);
+        assertTrue(database.saveAccount(new BankAccount(player.getUniqueId(), "Steve", 100.0, 1, 0L, true)));
+        when(player.getStatistic(Statistic.PLAY_ONE_MINUTE)).thenReturn(20 * 3600);
+        OfflinePlayer bob = mock(OfflinePlayer.class);
+        when(bob.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(bob.getName()).thenReturn("Bob");
+        Thread main = Thread.currentThread();
+        when(bob.getStatistic(Statistic.PLAY_ONE_MINUTE)).thenAnswer(i -> {
+            assertNotSame(main, Thread.currentThread());
+            return 20 * 60;
+        });
+        assertEquals("transfer.recipient-playtime", run(service.transfer(player, bob, 10.0)).key());
+        assertEquals(100.0, database.getAccount(player.getUniqueId()).orElseThrow().balance());
+    }
+
+    @Test
+    void adminChangesNameTheStaffMemberInTheNoteAndTheAudit() {
+        assertTrue(database.saveAccount(new BankAccount(player.getUniqueId(), "Steve", 100.0, 1, 0L, true)));
+        List<String> audit = new ArrayList<>();
+        service.setAuditSink(new AuditSink() {
+            @Override
+            public void record(UUID uuid, String username, String action, double amount, double oldBalance, double newBalance,
+                               boolean incoming, UUID counterparty, String counterpartyName) {
+                audit.add("player action " + action);
+            }
+
+            @Override
+            public void recordAdmin(UUID uuid, String username, String action, double oldBalance, double newBalance, String staff) {
+                audit.add(username + " " + action + " " + oldBalance + " " + newBalance + " " + staff);
+            }
+        });
+        assertTrue(run(service.addBalance(player, 50.0, "Alex")).success());
+        assertTrue(run(service.resetAccount(player, "CONSOLE")).success());
+        assertEquals(List.of("Steve admin-add 100.0 150.0 Alex", "Steve admin-reset 150.0 0.0 CONSOLE"), audit);
+        assertEquals("Admin reset account by CONSOLE", database.getRecentTransactions(player.getUniqueId(), 1).getFirst().note());
+    }
+
+    @Test
+    void anAccountThatNeverClaimedIsNotShownAsReady() {
+        BankLevel earning = new BankLevel(1, "Starter Account", 50_000_000.0, 2.0, 250_000.0, 0.0, List.of(),
+                List.of(new InterestTranche(0.0, 1_000_000.0, 2.0)));
+        when(levels.getLevel(1)).thenReturn(Optional.of(earning));
+        assertTrue(database.saveAccount(new BankAccount(player.getUniqueId(), "Steve", 1000.0, 1, 0L, true, 0.0)));
+        run(service.loadAccount(player));
+        assertEquals("After the next claim", service.getInterestTimeRemaining(player));
+        assertTrue(database.saveAccount(new BankAccount(player.getUniqueId(), "Steve", 1000.0, 1, 0L, true, 500.0)));
+        run(service.loadAccount(player));
+        assertEquals("Ready now", service.getInterestTimeRemaining(player));
     }
 }
