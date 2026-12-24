@@ -36,8 +36,11 @@ public record Payment(UUID id, String server, UUID account, UUID player, String 
         }
     }
 
-    /** REFUND: the account did not take the money, so the purse gets it back. OWED: the purse refused that refund. */
-    public enum State { OPEN, REFUND, OWED }
+    /**
+     * REFUND: the account did not take the money, so the purse gets it back. OWED: the purse refused that refund.
+     * HELD: nobody can tell from here where the money is. OWED and HELD are for staff only.
+     */
+    public enum State { OPEN, REFUND, OWED, HELD }
 
     /** What a purse seen after a restart says about a payment the server never finished. */
     public enum Verdict { NOTHING_MISSING, MISSING, UNCLEAR }
@@ -60,7 +63,7 @@ public record Payment(UUID id, String server, UUID account, UUID player, String 
         if (amount <= 0.0) {
             return Verdict.NOTHING_MISSING;
         }
-        if (!economy.equals(economyNow)) {
+        if (state == State.OWED || state == State.HELD || !economy.equals(economyNow)) {
             return Verdict.UNCLEAR;
         }
         double tolerance = Math.min(0.005, amount / 4.0);
@@ -68,6 +71,7 @@ public record Payment(UUID id, String server, UUID account, UUID player, String 
         if (Math.abs(purseNow - whole) < tolerance) {
             return Verdict.NOTHING_MISSING;
         }
-        return Math.abs(purseNow - (whole - amount)) < tolerance ? Verdict.MISSING : Verdict.UNCLEAR;
+        // an economy may also answer 0 for a purse it has not loaded, so an empty purse proves nothing
+        return purseNow > 0.0 && Math.abs(purseNow - (whole - amount)) < tolerance ? Verdict.MISSING : Verdict.UNCLEAR;
     }
 }

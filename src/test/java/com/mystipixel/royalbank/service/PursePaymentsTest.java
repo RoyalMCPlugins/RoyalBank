@@ -2,7 +2,9 @@ package com.mystipixel.royalbank.service;
 
 import com.mystipixel.royalbank.config.BankLevel;
 import com.mystipixel.royalbank.config.InterestTranche;
+import com.mystipixel.royalbank.config.ItemRequirement;
 import com.mystipixel.royalbank.config.LevelManager;
+import com.mystipixel.royalbank.config.RequirementType;
 import com.mystipixel.royalbank.data.BankAccount;
 import com.mystipixel.royalbank.data.BankDatabase;
 import com.mystipixel.royalbank.data.Payment;
@@ -11,6 +13,7 @@ import com.mystipixel.royalbank.message.TestMessages;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -30,6 +33,7 @@ import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -84,6 +88,7 @@ class PursePaymentsTest {
         final List<String> told = new ArrayList<>();
         final BankDatabase database;
         final BankService service;
+        final LevelManager levels = mock(LevelManager.class);
         volatile int connections;
         volatile int allowed = Integer.MAX_VALUE;
         volatile boolean stuck;
@@ -101,7 +106,6 @@ class PursePaymentsTest {
             when(plugin.getLogger()).thenReturn(Logger.getLogger("PursePaymentsTest"));
             database = new BankDatabase(plugin, this::watched);
             assertTrue(database.connect());
-            LevelManager levels = mock(LevelManager.class);
             when(levels.getLevels()).thenReturn(Map.of(1, STARTER, 2, GOLD));
             when(levels.getLevel(1)).thenReturn(Optional.of(STARTER));
             when(levels.getLevel(2)).thenReturn(Optional.of(GOLD));
@@ -131,8 +135,27 @@ class PursePaymentsTest {
                 connections++;
                 boolean lose = loseCommit == connections;
                 Connection connection = pool.getConnection();
-                return proxy(Connection.class, connection, (name, ignored) -> !name.equals("createStatement") ? null
-                        : statement(connection.createStatement(), lose));
+                boolean[] transaction = {false};
+                return proxy(Connection.class, connection, (name, arguments) -> {
+                    if (name.equals("createStatement")) {
+                        transaction[0] = true;
+                        return statement(connection.createStatement(), lose);
+                    }
+                    return !lose || transaction[0] || !name.equals("prepareStatement") || arguments.length != 1 ? null
+                            : single(connection.prepareStatement((String) arguments[0]));
+                });
+            });
+        }
+
+        // a statement outside a transaction: done, but the answer is lost
+        private PreparedStatement single(PreparedStatement real) {
+            return proxy(PreparedStatement.class, real, (name, args) -> {
+                if (name.equals("executeUpdate")) {
+                    real.executeUpdate();
+                    down = true;
+                    throw new SQLException("connection lost");
+                }
+                return null;
             });
         }
 
@@ -226,6 +249,7 @@ class PursePaymentsTest {
         Economy economy = mock(Economy.class);
         when(economy.getName()).thenReturn("TestCoins");
         when(economy.getBalance(any(OfflinePlayer.class))).thenAnswer(i -> purse);
+        when(economy.hasAccount(any(OfflinePlayer.class))).thenReturn(true);
         when(economy.has(any(OfflinePlayer.class), anyDouble())).thenAnswer(i -> purse >= i.getArgument(1, Double.class));
         when(economy.withdrawPlayer(any(OfflinePlayer.class), anyDouble())).thenAnswer(i -> move(-i.getArgument(1, Double.class)));
         when(economy.depositPlayer(any(OfflinePlayer.class), anyDouble())).thenAnswer(i -> purseRefuses
@@ -359,7 +383,7 @@ class PursePaymentsTest {
         server.database.openPayment(odd);
         assertEquals(1, check(server));
         assertEquals(BANK, server.stored(STEVE), 1e-9);
-        assertEquals(List.of(odd), server.threads.run(server.service.unfinishedPayments()));
+        assertEquals(odd.id(), server.threads.run(server.service.unfinishedPayments()).getFirst().id());
 
         assertTrue(server.threads.run(server.service.finishPayment(odd, true, "Admin")).success());
         assertEquals("admin.payments.gone", server.threads.run(server.service.finishPayment(odd, true, "Admin")).key());
@@ -399,6 +423,99 @@ class PursePaymentsTest {
         assertEquals(PURSE, purse, 1e-9);
         assertEquals(2, server.database.openPayments().size());
         assertEquals(2, server.service.paymentsWaitingForStaff());
+    }
+
+    // what staff were asked to look at stays theirs, whatever the purse happens to hold at the next start
+    @Test
+    void aHeldPaymentIsNotDecidedByALaterStart() throws Exception {
+        for (double later : new double[]{PURSE - 300.0, PURSE + 300.0}) {
+            purse = PURSE;
+            Server server = server("held-" + later);
+            check(server);
+            purseBreaks = true;
+            server.threads.run(server.service.deposit(steve, 300.0));
+            server.threads.run(server.service.withdraw(steve, 300.0));
+            purseBreaks = false;
+            server.threads.settle();
+            purse = later;
+            Server next = new Server(folder.resolve("held-" + later));
+            assertEquals(2, check(next));
+            assertEquals(BANK - 300.0, next.stored(STEVE), 1e-9);
+            assertEquals(2, next.database.openPayments().size());
+        }
+    }
+
+    @Test
+    void anUnclearPaymentIsLookedAtOnce() throws Exception {
+        Server server = server("once");
+        server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.DEPOSIT,
+                Payment.State.OPEN, 300.0, PURSE, "TestCoins", 1L));
+        purse = 5.0;
+        assertEquals(1, check(server));
+        purse = PURSE - 300.0;
+        Server next = new Server(folder.resolve("once"));
+        assertEquals(1, check(next));
+        assertEquals(BANK, next.stored(STEVE), 1e-9);
+    }
+
+    @Test
+    void aStartWithoutADatabaseLeavesPaymentsToStaff() throws Exception {
+        Server server = server("no-start");
+        server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.DEPOSIT,
+                Payment.State.OPEN, 300.0, PURSE, "TestCoins", 1L));
+        server.down = true;
+        check(server);
+        server.down = false;
+        server.service.retryPayments();
+        server.threads.settle();
+        assertEquals(1, server.service.paymentsWaitingForStaff());
+        assertEquals(Payment.State.HELD, server.database.openPayments().getFirst().state());
+    }
+
+    @Test
+    void anEmptyPurseProvesNothing() {
+        Payment all = new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.DEPOSIT, Payment.State.OPEN,
+                PURSE, PURSE, "TestCoins", 1L);
+        assertEquals(Payment.Verdict.UNCLEAR, all.judge(0.0, "TestCoins"));
+        assertEquals(Payment.Verdict.NOTHING_MISSING, all.judge(PURSE, "TestCoins"));
+    }
+
+    @Test
+    void aPurseEmptiedMeanwhileIsNotCharged() throws Exception {
+        Server server = server("poor");
+        CompletableFuture<?> deposit = server.start(Action.DEPOSIT);
+        purse = 100.0;
+        assertEquals("deposit.not-enough-money", ((OperationResult) server.threads.run(deposit)).key());
+        server.threads.settle();
+        assertEquals(100.0, purse, 1e-9);
+        assertEquals(BANK, server.stored(STEVE), 1e-9);
+        assertEquals(List.of(), server.database.openPayments());
+    }
+
+    // the player is gone when the items of a saved upgrade are to be taken, and the undo gets no answer either
+    @Test
+    void anUpgradeIsUndoneOnceWhateverTheDatabaseAnswers() throws Exception {
+        for (int lost = 0; lost <= 5; lost++) {
+            purse = PURSE;
+            Server server = server("undo-" + lost);
+            // needs no amount, so it is there at first; after the save the player is not
+            BankLevel withItem = new BankLevel(2, "Gold Account", 20_000.0, 2.0, 1_000.0, 300.0,
+                    List.of(new ItemRequirement(RequirementType.VANILLA, Material.GOLD_BLOCK, null, 0)), GOLD.interestTranches());
+            when(server.levels.getNextLevel(1)).thenReturn(Optional.of(withItem));
+            bukkit.when(() -> Bukkit.getPlayer(STEVE)).thenReturn(null);
+            server.loseCommit = lost;
+            CompletableFuture<?> upgrade = server.start(Action.UPGRADE);
+            server.threads.run(upgrade);
+            for (int i = 0; i < 3; i++) {
+                server.threads.settle();
+                server.down = false;
+                server.service.retryPayments();
+            }
+            server.threads.settle();
+            assertEquals(1, server.database.getAccount(STEVE).orElseThrow().level(), "lost " + lost);
+            assertEquals(PURSE, purse, 1e-9, "lost " + lost);
+            assertEquals(List.of(), server.database.openPayments(), "lost " + lost);
+        }
     }
 
     @Test

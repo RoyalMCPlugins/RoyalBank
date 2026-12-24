@@ -143,7 +143,11 @@ public final class BankGui implements Listener {
 
     // player looks at the menu, subject is whose bank it shows
     private void open(Player player, Subject subject, String menuId, MenuTemplate template, List<BankTransaction> transactions) {
-        Inventory inventory = Bukkit.createInventory(new BankHolder(menuId, subject.viewOnly() ? subject.player() : null), template.size(), Text.color(template.title()));
+        String title = subject.viewOnly()
+                ? template.title() + messages.get("admin.view.title-suffix", "player", String.valueOf(subject.player().getName()))
+                : template.title();
+        Inventory inventory = Bukkit.createInventory(new BankHolder(menuId, subject.viewOnly() ? subject.player() : null),
+                template.size(), Text.color(title));
         template.applyFiller(inventory);
 
         GuiContext context = context(subject);
@@ -439,7 +443,9 @@ public final class BankGui implements Listener {
             playSound(menus.get(menuId), player, result.success() ? "sounds.success" : "sounds.fail");
             // next tick: a result that needed no database work arrives inside the click itself
             Bukkit.getScheduler().runTask(plugin, () -> {
-                if (player.isOnline()) {
+                // staff may have opened someone else's bank meanwhile
+                if (player.isOnline() && !(player.getOpenInventory().getTopInventory().getHolder() instanceof BankHolder holder
+                        && holder.viewed() != null)) {
                     openMain(player);
                 }
             });

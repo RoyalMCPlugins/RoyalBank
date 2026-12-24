@@ -517,6 +517,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             if (!done) {
                 return OperationResult.fail("admin.payments.gone");
             }
+            payments.finishedByStaff();
             plugin.getLogger().info(staff + (intoBank ? " put into the bank: " : " closed: ") + payments.describe(payment));
             return OperationResult.success(intoBank ? "admin.payments.returned" : "admin.payments.closed",
                     "amount", money(payment.amount()), "player", payment.playerName());
@@ -531,7 +532,8 @@ public final class BankService implements Listener, RoyalBankAPI {
         return onDb("put into the bank: " + payments.describe(payment), () -> database.<Boolean>settlePayment(payment.id(), key,
                 (current, depositors, nextSeq) -> {
                     double newBalance = round(current.balance() + payment.amount());
-                    List<CoopContribution> contributions = !shared || payment.amount() <= 0.0 ? List.of() : List.of(new CoopContribution(
+                    // a returned withdrawal may have been other members' money, so nobody is named as its depositor
+                    List<CoopContribution> contributions = !shared || !payment.kind().fromPurse() || payment.amount() <= 0.0 ? List.of() : List.of(new CoopContribution(
                             payment.account(), payment.player(), payment.playerName(), payment.amount(), nextSeq));
                     return new BankDatabase.Change<>(List.of(current.withBalance(newBalance)),
                             List.of(ledger(current, shared ? "COOP_RECOVERED" : "RECOVERED", payment.amount(), newBalance, note)),
@@ -605,7 +607,7 @@ public final class BankService implements Listener, RoyalBankAPI {
                     : OperationResult.success("deposit.success", "amount", money(charge));
             return BankDatabase.Change.write(updated, rows, new Outcome(result, current.balance(), principal, paidBonus));
         };
-        return pay(payment, "deposit.failed", key, rule, saved -> {
+        return pay(payment, OperationResult.fail("deposit.not-enough-money"), "deposit.failed", key, rule, saved -> {
             if (!saved.saved()) {
                 return done(notCharged(saved, "deposit.needs-staff", "deposit.refunded"));
             }
@@ -627,10 +629,11 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     // takes the charge from the purse and settles it with the account; failedKey: the purse refused, with {reason}
-    private CompletableFuture<OperationResult> pay(PursePayments.Charge charge, String failedKey, BankDatabase.NewAccount key,
+    private CompletableFuture<OperationResult> pay(PursePayments.Charge charge, OperationResult tooPoor, String failedKey,
+                                                   BankDatabase.NewAccount key,
                                                    BankDatabase.CoopRule<Outcome> rule,
                                                    Function<PursePayments.Settled<Outcome>, CompletableFuture<OperationResult>> then) {
-        return payments.take(charge, reason -> new OperationResult(false, failedKey, MessageManager.pairs("reason", reason)))
+        return payments.take(charge, tooPoor, reason -> new OperationResult(false, failedKey, MessageManager.pairs("reason", reason)))
                 .thenCompose(problem -> problem.isPresent() ? done(problem.get()) : payments.settle(charge, key, rule, then));
     }
 
@@ -1023,7 +1026,7 @@ public final class BankService implements Listener, RoyalBankAPI {
                     List.of(contribution),
                     new Outcome(OperationResult.silent(), current.balance(), newBalance, 0.0));
         };
-        return pay(payment, "deposit.failed", key, rule, saved -> {
+        return pay(payment, OperationResult.fail("account.deposit.not-enough-money"), "deposit.failed", key, rule, saved -> {
             if (!saved.saved()) {
                 return done(notCharged(saved, "deposit.needs-staff", "account.deposit.refunded"));
             }
@@ -1178,8 +1181,18 @@ public final class BankService implements Listener, RoyalBankAPI {
                 Boolean.TRUE).withPayment(refund);
     }
 
-    private boolean stillHasItems(Player player, List<ItemRequirement> requirements) {
-        return requirements.isEmpty() || (player.isOnline() && getMissingItems(player, requirements).isEmpty());
+    // takes the items if they are all there. After a wait for the database the player may have joined again, and
+    // only the inventory of the Player object that is on the server now counts.
+    private boolean takeItems(Player player, List<ItemRequirement> requirements) {
+        if (requirements.isEmpty()) {
+            return true;
+        }
+        Player present = Bukkit.getPlayer(player.getUniqueId());
+        if (present == null || !getMissingItems(present, requirements).isEmpty()) {
+            return false;
+        }
+        removeItems(present, requirements);
+        return true;
     }
 
     private CompletableFuture<OperationResult> upgradeAccount(Player purse, UUID accountId, String label, boolean blocking) {
@@ -1198,8 +1211,9 @@ public final class BankService implements Listener, RoyalBankAPI {
         }
         // one provider for the whole operation, so a refund goes back where the money came from
         Economy eco = vaultHook.getEconomy();
+        OperationResult tooPoor = OperationResult.fail("account.upgrade.not-enough-money", "cost", money(next.upgradeMoneyCost()));
         if (!eco.has(purse, next.upgradeMoneyCost())) {
-            return done(OperationResult.fail("account.upgrade.not-enough-money", "cost", money(next.upgradeMoneyCost())));
+            return done(tooPoor);
         }
         List<String> missing = getMissingItems(purse, next.itemRequirements());
         if (!missing.isEmpty()) {
@@ -1208,33 +1222,36 @@ public final class BankService implements Listener, RoyalBankAPI {
         BankDatabase.NewAccount key = shared(accountId, label);
         PursePayments.Charge payment = new PursePayments.Charge(payments.payment(Payment.Kind.SHARED_UPGRADE, accountId, purse,
                 next.upgradeMoneyCost(), eco), eco, purse, "account upgrade", blocking);
-        return pay(payment, "upgrade.failed", key, (current, depositors, nextSeq) ->
+        return pay(payment, tooPoor, "upgrade.failed", key, (current, depositors, nextSeq) ->
                 levelUp(current, account.level(), next, "COOP_UPGRADE", "account.upgrade.max-level", OperationResult.silent()), saved -> {
                     if (!saved.saved()) {
                         return done(notCharged(saved, "upgrade.needs-staff", "upgrade.refunded"));
                     }
-                    if (stillHasItems(purse, next.itemRequirements())) {
-                        removeItems(purse, next.itemRequirements());
+                    if (takeItems(purse, next.itemRequirements())) {
                         call(() -> new BankUpgradeEvent(purse, accountId, next.level(), next.upgradeMoneyCost()));
                         return done(OperationResult.silent());
                     }
-                    PursePayments.Charge refund = refundOf(payment);
-                    return this.<Boolean>save(blocking, "undo shared account upgrade " + accountId, () -> database.change(key, current ->
-                            undoLevelUp(current, account.level(), next, "COOP_UPGRADE_REVERTED", refund.payment()))).thenApply(undone -> {
-                        if (undone.isEmpty() || !undone.get().written()) {
-                            logKeptUpgrade(purse, accountId);
-                            return OperationResult.silent();
-                        }
-                        if (!payments.refund(refund)) {
-                            return OperationResult.fail("upgrade.needs-staff");
-                        }
-                        return OperationResult.fail("upgrade.missing-items", "items", joinItems(getMissingItems(purse, next.itemRequirements())));
-                    });
+                    return undoUpgrade(payment, key, account.level(), next, "COOP_UPGRADE_REVERTED", OperationResult.silent());
                 });
     }
 
-    private static PursePayments.Charge refundOf(PursePayments.Charge charge) {
-        return new PursePayments.Charge(charge.payment().refund(), charge.economy(), charge.player(), charge.operation(), charge.blocking());
+    // the items were gone when they were to be taken. kept: the answer when the upgrade has to stay
+    private CompletableFuture<OperationResult> undoUpgrade(PursePayments.Charge charge, BankDatabase.NewAccount key, int paidFrom,
+                                                           BankLevel next, String type, OperationResult kept) {
+        Player player = charge.player();
+        PursePayments.Charge refund = new PursePayments.Charge(charge.payment().refund(), charge.economy(), player,
+                charge.operation(), charge.blocking());
+        return payments.undo(refund, key, current -> undoLevelUp(current, paidFrom, next, type, refund.payment()), (stored, refunded) -> {
+            if (!charge.payment().kind().shared()) {
+                cacheIfOnline(stored);
+            }
+            if (refunded.isEmpty()) {
+                logKeptUpgrade(player, key.uuid());
+                return kept;
+            }
+            return refunded.get() ? OperationResult.fail("upgrade.missing-items", "items", joinItems(getMissingItems(player, next.itemRequirements())))
+                    : OperationResult.fail("upgrade.needs-staff");
+        });
     }
 
     private void logKeptUpgrade(Player player, UUID accountId) {
@@ -1283,8 +1300,9 @@ public final class BankService implements Listener, RoyalBankAPI {
 
         // one provider for the whole operation, so a refund goes back where the money came from
         Economy eco = vaultHook.getEconomy();
+        OperationResult tooPoor = OperationResult.fail("upgrade.not-enough-money", "cost", money(nextLevel.upgradeMoneyCost()));
         if (!eco.has(player, nextLevel.upgradeMoneyCost())) {
-            return done(OperationResult.fail("upgrade.not-enough-money", "cost", money(nextLevel.upgradeMoneyCost())));
+            return done(tooPoor);
         }
 
         List<String> missingItems = getMissingItems(player, nextLevel.itemRequirements());
@@ -1295,7 +1313,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         BankDatabase.NewAccount key = personal(player);
         PursePayments.Charge payment = new PursePayments.Charge(payments.payment(Payment.Kind.UPGRADE, key.uuid(), player,
                 nextLevel.upgradeMoneyCost(), eco), eco, player, "upgrade", false);
-        return pay(payment, "upgrade.failed", key, (current, depositors, nextSeq) ->
+        return pay(payment, tooPoor, "upgrade.failed", key, (current, depositors, nextSeq) ->
                 levelUp(current, account.level(), nextLevel, "UPGRADE", "upgrade.max-level",
                         OperationResult.success("upgrade.success", "level_name", nextLevel.name())), saved -> {
             if (!saved.saved()) {
@@ -1304,26 +1322,12 @@ public final class BankService implements Listener, RoyalBankAPI {
             }
 
             // the items were checked before the save, a tick or two ago; check again before taking them
-            if (stillHasItems(player, nextLevel.itemRequirements())) {
-                removeItems(player, nextLevel.itemRequirements());
+            if (takeItems(player, nextLevel.itemRequirements())) {
                 cacheIfOnline(saved.account());
                 call(() -> new BankUpgradeEvent(player, player.getUniqueId(), nextLevel.level(), nextLevel.upgradeMoneyCost()));
                 return done(saved.result().result());
             }
-            PursePayments.Charge refund = refundOf(payment);
-            return this.<Boolean>save(false, "undo upgrade for " + key.username(), () -> database.change(key, current ->
-                    undoLevelUp(current, account.level(), nextLevel, "UPGRADE_REVERTED", refund.payment()))).thenApply(undone -> {
-                if (undone.isEmpty() || !undone.get().written()) {
-                    logKeptUpgrade(player, player.getUniqueId());
-                    cacheIfOnline(saved.account());
-                    return saved.result().result();
-                }
-                cacheIfOnline(undone.get().account());
-                if (!payments.refund(refund)) {
-                    return OperationResult.fail("upgrade.needs-staff");
-                }
-                return OperationResult.fail("upgrade.missing-items", "items", joinItems(getMissingItems(player, nextLevel.itemRequirements())));
-            });
+            return undoUpgrade(payment, key, account.level(), nextLevel, "UPGRADE_REVERTED", saved.result().result());
         });
     }
 

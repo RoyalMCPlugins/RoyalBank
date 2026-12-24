@@ -121,9 +121,9 @@ public final class BankDatabase {
     }
 
     /**
-     * The answer of {@link #settlePayment} and {@link #cancelPayment}.
+     * The answer of {@link #settlePayment}, {@link #cancelPayment} and {@link #changeWithPayment}.
      *
-     * @param open whether the payment was still recorded; false means it was settled before
+     * @param open whether the payment was (still) recorded; for the first two, false means it was settled before
      * @param account the account as it is stored now
      * @param change what the rule decided; null when the payment was not open or was cancelled
      */
@@ -381,9 +381,9 @@ public final class BankDatabase {
         }
     }
 
-    public void markPaymentOwed(UUID id) throws SQLException {
+    public void markPayment(UUID id, Payment.State state) throws SQLException {
         try (Connection connection = dataSource.getConnection()) {
-            markPayment(connection, id, Payment.State.OWED);
+            markPayment(connection, id, state);
         }
     }
 
@@ -454,6 +454,21 @@ public final class BankDatabase {
                 markPayment(tx.connection(), id, Payment.State.REFUND);
             }
             return new Settlement<>(open, current, null);
+        });
+    }
+
+    /**
+     * A change that records its payment, written at most once however often it is asked for: open means the payment
+     * is recorded, by this call or by an earlier one that got no answer.
+     */
+    public <R> Settlement<R> changeWithPayment(UUID id, NewAccount key, Rule<R> rule) throws SQLException {
+        return db.inTransaction(tx -> {
+            BankAccount current = lockOrCreate(tx, key);
+            if (lockPayment(tx, id)) {
+                return new Settlement<>(true, current, null);
+            }
+            Change<R> change = apply(tx, rule.decide(current));
+            return new Settlement<>(change.written(), change.written() ? change.account() : current, change);
         });
     }
 

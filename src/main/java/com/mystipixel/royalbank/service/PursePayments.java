@@ -11,8 +11,8 @@ import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 
+import java.sql.SQLException;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -101,7 +102,8 @@ final class PursePayments {
     }
 
     /** Records the charge, then takes it from the purse. Empty when that worked, otherwise the player's answer. */
-    CompletableFuture<Optional<OperationResult>> take(Charge charge, Function<String, OperationResult> refused) {
+    CompletableFuture<Optional<OperationResult>> take(Charge charge, OperationResult tooPoor,
+                                                      Function<String, OperationResult> refused) {
         Payment payment = charge.payment();
         return db.run(charge.blocking(), "record " + describe(payment), () -> {
             database.openPayment(payment);
@@ -122,6 +124,11 @@ final class PursePayments {
             }
             EconomyResponse response;
             try {
+                // the purse may have changed since the caller looked, and some economies take what is not there
+                if (!charge.economy().has(charge.player(), payment.amount())) {
+                    close(payment);
+                    return Optional.of(tooPoor);
+                }
                 response = charge.economy().withdrawPlayer(charge.player(), payment.amount());
             } catch (RuntimeException | LinkageError e) {
                 hold(payment, "the economy plugin failed while taking it from the purse", e);
@@ -198,11 +205,7 @@ final class PursePayments {
         if (payout.paid().isPresent() && !payout.paid().get()) {
             logger.severe("RoyalBank: could not refund the " + describe(payment) + " after its " + charge.operation()
                     + " was not saved. Vault: " + payout.error() + ". See /bank admin payments.");
-            keepTrying(payment, () -> db.run(false, "mark " + describe(payment) + " as owed", () -> {
-                database.markPaymentOwed(payment.id());
-                return true;
-            }));
-            waitingForStaff++;
+            leaveToStaff(payment, Payment.State.OWED);
         }
         return payout.paid().orElse(false);
     }
@@ -242,11 +245,28 @@ final class PursePayments {
             if (settlement.open() && !settlement.change().written()) {
                 logger.severe("RoyalBank: the " + describe(payment) + " did not reach the purse and could not be put back."
                         + " See /bank admin payments.");
-                waitingForStaff++;
+                leaveToStaff(payment, Payment.State.HELD);
                 return Optional.of(refused);
             }
             onReturned.accept(settlement.account());
             return Optional.of(returned);
+        }));
+    }
+
+    /**
+     * Takes back a saved change: rule reverses it and records refund with it, then the purse is refunded.
+     * undone gets nothing when the rule turned it down, and otherwise whether the purse has its money.
+     */
+    CompletableFuture<OperationResult> undo(Charge refund, BankDatabase.NewAccount key, BankDatabase.Rule<Boolean> rule,
+                                            BiFunction<BankAccount, Optional<Boolean>, OperationResult> undone) {
+        Payment payment = refund.payment();
+        return orLater(payment, refund.blocking(), blocking -> db.run(blocking, "undo " + describe(payment),
+                () -> database.changeWithPayment(payment.id(), key, rule)).handle((settlement, failure) -> {
+            if (failure != null) {
+                return Optional.empty();
+            }
+            return Optional.of(undone.apply(settlement.account(),
+                    settlement.open() ? Optional.of(refund(refund)) : Optional.empty()));
         }));
     }
 
@@ -274,8 +294,17 @@ final class PursePayments {
         });
     }
 
-    private void hold(Payment payment, String why, Throwable cause) {
+    // marked, so that no later start decides about it from a purse that has changed since
+    private void leaveToStaff(Payment payment, Payment.State state) {
         waitingForStaff++;
+        keepTrying(payment, () -> db.run(false, "mark " + describe(payment) + " as " + state, () -> {
+            database.markPayment(payment.id(), state);
+            return true;
+        }));
+    }
+
+    private void hold(Payment payment, String why, Throwable cause) {
+        leaveToStaff(payment, Payment.State.HELD);
         logger.log(Level.SEVERE, "RoyalBank: the " + describe(payment) + " is on hold: " + why
                 + ", so it is not known whether the purse changed. See /bank admin payments.", cause);
     }
@@ -313,41 +342,73 @@ final class PursePayments {
 
     /**
      * Compares what this server left behind with the purses. Call it right after the start, before anyone joins
-     * and changes a purse. later runs the second half: at once on SQLite, after a while on a shared database,
-     * where a copied server id could make another server's running payment look like one of ours.
+     * and changes a purse: each payment gets one look, and what that does not settle is marked for staff. later
+     * runs the second half: at once on SQLite, after a while on a shared database, where a copied server id could
+     * make another server's running payment look like one of ours.
      */
     CompletableFuture<Integer> checkLeftBehind(String serverId, Executor later,
                                                Function<Payment, CompletableFuture<Boolean>> putIntoBank) {
         server = serverId;
         long now = Instant.now().getEpochSecond();
-        return db.run(false, "read unfinished payments", database::openPayments).thenCompose(payments -> {
-            List<Seen> seen = new ArrayList<>();
-            int others = 0;
-            for (Payment payment : payments) {
-                if (payment.server().equals(serverId)) {
-                    seen.add(new Seen(payment, judge(payment)));
-                } else if (payment.createdAt() <= now - LISTED_AFTER_SECONDS) {
-                    others++;
-                }
-            }
-            waitingForStaff += others;
-            CompletableFuture<Integer> result = new CompletableFuture<>();
-            later.execute(() -> resolve(seen, putIntoBank).whenComplete((left, failure) -> {
-                waitingForStaff += left == null ? seen.size() : left;
+        CompletableFuture<Integer> result = new CompletableFuture<>();
+        db.run(false, "read unfinished payments", database::openPayments).thenCompose(payments -> {
+            List<Seen> seen = payments.stream().filter(payment -> payment.server().equals(serverId))
+                    .map(payment -> new Seen(payment, judge(payment))).toList();
+            int others = (int) payments.stream().filter(payment -> !payment.server().equals(serverId)
+                    && payment.createdAt() <= now - LISTED_AFTER_SECONDS).count();
+            return db.run(false, "mark unfinished payments", () -> {
+                holdForStaff(seen.stream().map(Seen::payment).toList());
+                return true;
+            }).thenAccept(marked -> later.execute(() -> resolve(seen, putIntoBank).thenAccept(left -> {
+                waitingForStaff += others + left;
                 if (waitingForStaff > 0) {
                     logger.warning(waitingForStaff + " bank payment(s) were not finished when a server stopped and need"
                             + " a look: /bank admin payments");
                 }
                 result.complete(waitingForStaff);
-            }));
-            return result;
+            })));
+        }).exceptionally(failure -> {
+            logger.log(Level.SEVERE, "RoyalBank: could not look at payments left unfinished by the last stop."
+                    + " They are left to staff: /bank admin payments", failure);
+            leaveAllToStaff(serverId, now);
+            result.complete(waitingForStaff);
+            return null;
         });
+        return result;
+    }
+
+    // the purses are changing by the time the database is back, so nothing can be compared any more
+    private void leaveAllToStaff(String serverId, long startedAt) {
+        Function<Boolean, CompletableFuture<Optional<OperationResult>>> step = blocking -> db.run(false, "mark unfinished payments", () -> {
+            List<Payment> left = database.openPayments().stream()
+                    .filter(payment -> payment.server().equals(serverId) && payment.createdAt() < startedAt).toList();
+            holdForStaff(left);
+            return left.size();
+        }).handle((count, failure) -> {
+            if (failure != null) {
+                return Optional.empty();
+            }
+            waitingForStaff += count;
+            return Optional.of(OperationResult.silent());
+        });
+        UUID id = UUID.randomUUID();
+        retries.put(id, new Retry(id, step));
+    }
+
+    private void holdForStaff(List<Payment> payments) throws SQLException {
+        for (Payment payment : payments) {
+            if (payment.state() != Payment.State.OWED) {
+                database.markPayment(payment.id(), Payment.State.HELD);
+            }
+        }
     }
 
     private Payment.Verdict judge(Payment payment) {
         try {
             Economy economy = vault.getEconomy();
-            return payment.judge(economy.getBalance(Bukkit.getOfflinePlayer(payment.player())), economyName(economy));
+            OfflinePlayer player = Bukkit.getOfflinePlayer(payment.player());
+            return economy.hasAccount(player) ? payment.judge(economy.getBalance(player), economyName(economy))
+                    : Payment.Verdict.UNCLEAR;
         } catch (RuntimeException | LinkageError e) {
             logger.log(Level.WARNING, "Could not read the purse of " + payment.playerName(), e);
             return Payment.Verdict.UNCLEAR;
@@ -376,7 +437,9 @@ final class PursePayments {
                 return true;
             });
             case MISSING -> putIntoBank.apply(payment).thenApply(paid -> {
-                logger.info("The unfinished " + describe(payment) + " went into the bank: the purse did not have the money.");
+                if (paid) {
+                    logger.info("The unfinished " + describe(payment) + " went into the bank: the purse did not have the money.");
+                }
                 return true;
             });
         };
@@ -397,6 +460,10 @@ final class PursePayments {
 
     int waitingForStaff() {
         return waitingForStaff;
+    }
+
+    void finishedByStaff() {
+        waitingForStaff = Math.max(0, waitingForStaff - 1);
     }
 
     CompletableFuture<Boolean> closeByStaff(Payment payment) {

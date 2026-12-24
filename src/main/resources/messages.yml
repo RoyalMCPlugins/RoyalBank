@@ -79,6 +79,8 @@ admin:
   # /bank admin view shows a player's bank menus without letting staff change anything.
   view:
     opened: "&eYou are looking at {player}'s bank. Nothing you click changes it."
+    # Added to the title of each menu.
+    title-suffix: " &8({player})"
     look-only: "&eThis is {player}'s bank, so you can only look."
     player-only: "&cOnly players can open a bank menu. Use /bank admin balance or /bank admin transactions."
   # /bank admin payments: money that was on its way between a purse and the bank when something went wrong and

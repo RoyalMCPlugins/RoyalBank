@@ -57,7 +57,11 @@ public interface RoyalBankAPI {
     /** Blocks; {@link #getAccountViewAsync} does not. */
     AccountView getAccountView(UUID accountId, String label);
 
-    /** Blocks; {@link #accountDepositAsync} does not. */
+    /**
+     * Null when it worked, otherwise what to tell the player. When the database does not answer, that says to wait:
+     * RoyalBank then finishes or refunds the payment by itself, so never give the money back on your side. The same
+     * goes for {@link #accountWithdraw} and {@link #accountUpgrade}. Blocks; {@link #accountDepositAsync} does not.
+     */
     String accountDeposit(Player purse, UUID accountId, String label, double amount);
 
     /** Blocks; {@link #accountWithdrawAsync} does not. */
