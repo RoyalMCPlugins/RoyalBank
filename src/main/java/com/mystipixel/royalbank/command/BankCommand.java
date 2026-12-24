@@ -117,9 +117,15 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             messages.send(sender, "permission.admin");
             return true;
         }
-        boolean levelsLoaded = plugin.reloadRoyalBank();
-        messages.send(sender, levelsLoaded ? "reload-success" : "reload-kept-levels",
-                "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        RoyalBankPlugin.ReloadResult result = plugin.reloadRoyalBank();
+        for (String problem : result.brokenFiles()) {
+            messages.send(sender, "reload-broken-file", "problem", problem);
+        }
+        if (!result.levelsLoaded()) {
+            messages.send(sender, "reload-kept-levels", "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        } else if (result.brokenFiles().isEmpty()) {
+            messages.send(sender, "reload-success", "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        }
         // the console already has these in the log
         if (sender instanceof Player) {
             for (String problem : levelManager.getProblems()) {

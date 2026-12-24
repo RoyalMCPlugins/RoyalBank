@@ -4,6 +4,8 @@ import net.milkbowl.vault.economy.Economy;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.util.OptionalInt;
+
 public final class VaultHook {
     private final JavaPlugin plugin;
     private Economy economy;
@@ -37,6 +39,13 @@ public final class VaultHook {
             economy = provider.getProvider();
         }
         return economy;
+    }
+
+    /** Digits the economy keeps after the decimal point; empty when it does not round. Main thread. */
+    public OptionalInt fractionalDigits() {
+        Economy current = getEconomy();
+        int digits = current == null ? -1 : current.fractionalDigits();
+        return digits < 0 ? OptionalInt.empty() : OptionalInt.of(digits);
     }
 
     // the economy last named in the log, so a provider is announced once and again only when it changes

@@ -1,5 +1,7 @@
 package com.mystipixel.royalbank.config;
 
+import com.mystipixel.royalcommon.config.ConfigProblems;
+import com.mystipixel.royalcommon.config.StrictValues;
 import org.bukkit.Material;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
@@ -57,9 +59,12 @@ public final class LevelManager {
             }
 
             List<ItemRequirement> requirements = loadRequirements(levelSection.getConfigurationSection("upgrade-cost"));
-            if (requirements == null) {
-                // a mistyped item line must not make the upgrade cheaper
-                problem("Upgrades to bank level " + levelNumber + " are disabled until its upgrade-cost.items are fixed.");
+            ConfigProblems costProblems = new ConfigProblems("config.yml levels." + levelNumber);
+            double moneyCost = StrictValues.cost(levelSection, "upgrade-cost.money", costProblems).orElse(0.0);
+            costProblems.lines().forEach(this::problem);
+            if (requirements == null || !costProblems.isEmpty()) {
+                // a mistyped cost must not make the upgrade cheaper
+                problem("Upgrades to bank level " + levelNumber + " are disabled until its upgrade-cost is fixed.");
                 broken.add(levelNumber);
                 requirements = Collections.emptyList();
             }
@@ -71,7 +76,7 @@ public final class LevelManager {
                     maxBalance,
                     fallbackInterestPercent,
                     levelSection.getDouble("max-interest", plugin.getConfig().getDouble("settings.max-daily-interest.amount", 50000.0)),
-                    levelSection.getDouble("upgrade-cost.money", 0.0),
+                    moneyCost,
                     requirements,
                     loadInterestTranches(levelSection.getConfigurationSection("interest-tranches"), fallbackInterestPercent, maxBalance)
             );
@@ -90,7 +95,7 @@ public final class LevelManager {
         return !newLevels.isEmpty();
     }
 
-    /** True when an upgrade-cost item line of this level could not be read, so upgrading to it is refused. */
+    /** True when the upgrade-cost of this level could not be read, so upgrading to it is refused. */
     public boolean isUpgradeDisabled(int level) {
         return brokenUpgrades.contains(level);
     }

@@ -6,7 +6,6 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
-import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -40,11 +39,8 @@ public final class MenuTemplate {
         return source;
     }
 
-    public static MenuTemplate load(File file, YamlConfiguration bundled, int defaultRows) {
-        FileConfiguration cfg = YamlConfiguration.loadConfiguration(file);
-        if (bundled != null) {
-            cfg.setDefaults(bundled);
-        }
+    /** cfg: the server's file, with the bundled copy as its defaults. */
+    public static MenuTemplate of(FileConfiguration cfg, int defaultRows) {
         String title = cfg.getString("title");
         int rows = Math.max(1, Math.min(6, cfg.getInt("rows", defaultRows)));
         int size = rows * 9;

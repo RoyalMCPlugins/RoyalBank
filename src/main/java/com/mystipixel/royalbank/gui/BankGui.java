@@ -66,8 +66,9 @@ public final class BankGui implements Listener {
         this.textInput = textInput;
     }
 
-    public void reload() {
-        menus.reload();
+    /** One line per menu file that did not parse and kept its old layout. */
+    public List<String> reload() {
+        return menus.reload();
     }
 
     public void openMain(Player player) {

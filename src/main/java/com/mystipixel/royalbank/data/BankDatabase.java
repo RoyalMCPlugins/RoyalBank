@@ -1,13 +1,12 @@
 package com.mystipixel.royalbank.data;
 
+import com.mystipixel.royalcommon.storage.Database;
+import com.mystipixel.royalcommon.storage.DatabaseSettings;
 import com.mystipixel.royalcommon.storage.Dialect;
 import com.mystipixel.royalcommon.storage.SchemaVersion;
 import com.mystipixel.royalcommon.storage.Tx;
 import com.mystipixel.royalcommon.storage.TxRunner;
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
 import org.bukkit.OfflinePlayer;
-import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -22,15 +21,13 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.UnaryOperator;
-import java.util.logging.Level;
 import javax.sql.DataSource;
 
 /**
- * SQLite or MySQL behind one HikariCP pool. Driver and pool come from Paper's library loader
+ * SQLite or MySQL through royal-common's {@link Database}. Driver and pool come from Paper's library loader
  * (plugin.yml {@code libraries}), nothing is shaded.
  *
  * <p>Every money change is one transaction that locks the account row, re-reads it and lets a rule decide
@@ -43,7 +40,7 @@ public final class BankDatabase {
     static final int SCHEMA_VERSION = 1;
     // a deadlock, lock wait timeout or busy database is retried this often before the action fails
     static final int TRANSACTION_ATTEMPTS = 3;
-    static final int DEFAULT_CONNECTION_TIMEOUT_SECONDS = 10;
+    private static final String DEFAULT_SQLITE_FILE = "bank.db";
 
     private static final double CONTRIBUTION_EPSILON = 1e-6;
 
@@ -114,8 +111,8 @@ public final class BankDatabase {
     private final UnaryOperator<DataSource> wrap;
 
     private Type type;
-    private HikariDataSource pool;
-    // the pool, or what wrap made of it; every query goes through this
+    private Database pool;
+    // the pool's connections, or what wrap made of it; every query goes through this
     private DataSource dataSource;
     private TxRunner db;
     private File databaseFile; // null when MYSQL
@@ -132,55 +129,24 @@ public final class BankDatabase {
 
     public boolean connect() {
         try {
-            ConfigurationSection storage = plugin.getConfig().getConfigurationSection("storage");
-            if (storage == null) {
-                storage = plugin.getConfig().createSection("storage");
+            DatabaseSettings settings = DatabaseSettings.from(plugin.getConfig().getConfigurationSection("storage"))
+                    .poolName("RoyalBank")
+                    .sqliteFile(DEFAULT_SQLITE_FILE)
+                    .mysqlDatabase("royalbank")
+                    .mysqlPoolSize(10)
+                    .mysqlProperties("useSSL=false")
+                    .build();
+            this.type = settings.isMysql() ? Type.MYSQL : Type.SQLITE;
+            this.pool = Database.open(settings, plugin.getDataFolder(), plugin.getLogger());
+            if (type == Type.SQLITE) {
+                databaseFile = new File(plugin.getDataFolder(),
+                        plugin.getConfig().getString("storage.sqlite-file", DEFAULT_SQLITE_FILE));
             }
-            String rawType = storage.getString("type", "SQLITE").toUpperCase(Locale.ROOT);
-            this.type = "MYSQL".equals(rawType) ? Type.MYSQL : Type.SQLITE;
-
-            HikariConfig hikari = new HikariConfig();
-            hikari.setPoolName("RoyalBank");
-            int timeoutSeconds = Math.max(1, storage.getInt("connection-timeout-seconds", DEFAULT_CONNECTION_TIMEOUT_SECONDS));
-            hikari.setConnectionTimeout(timeoutSeconds * 1000L);
-
-            if (type == Type.MYSQL) {
-                ConfigurationSection my = storage.getConfigurationSection("mysql");
-                if (my == null) {
-                    my = storage.createSection("mysql");
-                }
-                String host = my.getString("host", "localhost");
-                int port = my.getInt("port", 3306);
-                String database = my.getString("database", "royalbank");
-                String props = my.getString("properties", "useSSL=false");
-                loadDriver("com.mysql.cj.jdbc.Driver");
-                hikari.setJdbcUrl("jdbc:mysql://" + host + ":" + port + "/" + database + "?" + props);
-                hikari.setDriverClassName("com.mysql.cj.jdbc.Driver");
-                hikari.setUsername(my.getString("username", "root"));
-                hikari.setPassword(my.getString("password", ""));
-                hikari.setMaximumPoolSize(Math.max(1, my.getInt("pool-size", 10)));
-            } else {
-                File dataFolder = plugin.getDataFolder();
-                if (!dataFolder.exists() && !dataFolder.mkdirs()) {
-                    plugin.getLogger().severe("Could not create plugin data folder: " + dataFolder.getAbsolutePath());
-                    return false;
-                }
-                databaseFile = new File(dataFolder, storage.getString("sqlite-file", "bank.db"));
-                loadDriver("org.sqlite.JDBC");
-                hikari.setJdbcUrl("jdbc:sqlite:" + databaseFile.getAbsolutePath());
-                hikari.setDriverClassName("org.sqlite.JDBC");
-                hikari.setMaximumPoolSize(SqliteSettings.POOL_SIZE);
-                // driver properties, not connectionInitSql: sqlite-jdbc runs only the first statement of it
-                hikari.setDataSourceProperties(SqliteSettings.properties());
-            }
-
-            this.pool = openPool(hikari);
-            this.dataSource = wrap.apply(pool);
+            this.dataSource = wrap.apply(pool.dataSource());
             this.db = new TxRunner(dataSource, TRANSACTION_ATTEMPTS);
             migrate();
-            plugin.getLogger().info("RoyalBank connected to " + type + " storage.");
             return true;
-        } catch (Exception exception) {
+        } catch (SQLException | RuntimeException exception) {
             plugin.getLogger().severe("RoyalBank storage init failed: " + exception.getMessage());
             if (pool != null) {
                 pool.close();
@@ -188,30 +154,6 @@ public final class BankDatabase {
                 dataSource = null;
             }
             return false;
-        }
-    }
-
-    // Switching a fresh SQLite file to WAL takes a lock that busy_timeout doesn't cover, so a second
-    // server opening the same file at the same moment gets SQLITE_BUSY at once. Try again a few times.
-    private HikariDataSource openPool(HikariConfig hikari) throws InterruptedException {
-        for (int attempt = 1; ; attempt++) {
-            try {
-                return new HikariDataSource(hikari);
-            } catch (RuntimeException failed) {
-                String message = String.valueOf(failed.getMessage());
-                if (type != Type.SQLITE || !message.contains("SQLITE_BUSY") || attempt >= 10) {
-                    throw failed;
-                }
-                Thread.sleep(200L * attempt);
-            }
-        }
-    }
-
-    private void loadDriver(String driverClass) {
-        try {
-            Class.forName(driverClass, true, getClass().getClassLoader());
-        } catch (ClassNotFoundException exception) {
-            plugin.getLogger().log(Level.WARNING, "JDBC driver not found on classpath: " + driverClass, exception);
         }
     }
 
@@ -239,10 +181,20 @@ public final class BankDatabase {
         if (before < SCHEMA_VERSION) {
             plugin.getLogger().info("Database schema migrated from version " + before + " to " + SCHEMA_VERSION + ".");
         }
+        warnAboutLeftBehindFile(before);
         // NULL means "not known yet" (a row written without the column) and starts at the current balance
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
             statement.executeUpdate("UPDATE player_banks SET min_balance_since_claim = balance WHERE min_balance_since_claim IS NULL");
+        }
+    }
+
+    // "mariadb" used to be read as SQLite, and a switch to MySQL starts empty; either looks like lost balances
+    private void warnAboutLeftBehindFile(int schemaBefore) {
+        File file = new File(plugin.getDataFolder(), DEFAULT_SQLITE_FILE);
+        if (mysql() && schemaBefore == 0 && file.length() > 0) {
+            plugin.getLogger().warning("This MySQL database had no RoyalBank tables, so every account starts empty."
+                    + " The accounts in " + file.getName() + " are not copied over; set storage.type to sqlite to use them again.");
         }
     }
 

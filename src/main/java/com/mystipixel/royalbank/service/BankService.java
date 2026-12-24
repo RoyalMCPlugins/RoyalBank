@@ -14,12 +14,12 @@ import com.mystipixel.royalbank.data.BankAccount;
 import com.mystipixel.royalbank.data.BankDatabase;
 import com.mystipixel.royalbank.data.BankTransaction;
 import com.mystipixel.royalbank.data.CoopContribution;
-import com.mystipixel.royalbank.hooks.RoyalMayorsHook;
 import com.mystipixel.royalbank.hooks.VaultHook;
 import com.mystipixel.royalbank.message.MessageManager;
 import com.mystipixel.royalbank.security.AbuseMonitor;
 import com.mystipixel.royalbank.util.Amounts;
 import com.mystipixel.royalbank.util.Text;
+import com.mystipixel.royalcommon.hooks.MayorsModifiers;
 import com.mystipixel.royalcommon.storage.BusyGuard;
 import com.mystipixel.royalcommon.storage.DbExecutor;
 import net.milkbowl.vault.economy.Economy;
@@ -87,7 +87,7 @@ public final class BankService implements Listener, RoyalBankAPI {
     private final AbuseMonitor abuseMonitor;
     private final MessageManager messages;
     private final DbExecutor db;
-    private final RoyalMayorsHook mayors;
+    private final MayorsModifiers mayors;
     private AuditSink auditSink;
 
     // online players only, for display; every change writes the DB first, then refreshes this from the committed row
@@ -108,7 +108,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         this.vaultHook = vaultHook;
         this.messages = messages;
         this.db = db;
-        this.mayors = new RoyalMayorsHook(plugin.getLogger());
+        this.mayors = new MayorsModifiers(plugin.getLogger());
         this.abuseMonitor = new AbuseMonitor(plugin, messages);
         this.auditSink = new LocalAuditSink(abuseMonitor);
     }
@@ -418,8 +418,8 @@ public final class BankService implements Listener, RoyalBankAPI {
 
     public CompletableFuture<OperationResult> deposit(Player player, double amount) {
         return guarded(player.getUniqueId(), "deposit", () -> {
-            double sanitized = Amounts.sanitize(plugin, amount);
-            double minimum = plugin.getConfig().getDouble("settings.amount-limits.min-transaction", 0.01);
+            double sanitized = purseAmount(Amounts.sanitize(plugin, amount));
+            double minimum = purseMinimum();
             if (sanitized < minimum) {
                 return done(OperationResult.fail("amount.too-small", "minimum", money(minimum)));
             }
@@ -437,7 +437,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         // both the bank credit and the wallet debit come from the rounded post-deposit balance, so they
         // match to the unit
         double principalBalance = round(Math.min(account.balance() + Math.min(amount, availableSpace), level.maxBalance()));
-        double charge = round(principalBalance - account.balance());
+        double charge = purseAmount(principalBalance - account.balance());
         if (charge <= 0.0) {
             return done(OperationResult.fail("deposit.bank-full"));
         }
@@ -501,8 +501,8 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     private CompletableFuture<OperationResult> withdrawFlow(Player player, double amount) {
-        double withdrawn = Amounts.sanitize(plugin, amount);
-        double minimum = plugin.getConfig().getDouble("settings.amount-limits.min-transaction", 0.01);
+        double withdrawn = purseAmount(Amounts.sanitize(plugin, amount));
+        double minimum = purseMinimum();
         if (withdrawn < minimum) {
             return done(OperationResult.fail("amount.too-small", "minimum", money(minimum)));
         }
@@ -567,7 +567,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             }
         }
         double sent = Amounts.sanitize(plugin, amount);
-        double minimum = plugin.getConfig().getDouble("settings.amount-limits.min-transaction", 0.01);
+        double minimum = minTransaction();
         if (sent < minimum) {
             return done(OperationResult.fail("amount.too-small", "minimum", money(minimum)));
         }
@@ -759,8 +759,8 @@ public final class BankService implements Listener, RoyalBankAPI {
 
     private CompletableFuture<OperationResult> depositToAccount(Player purse, UUID accountId, String label, double amount,
                                                                 boolean blocking) {
-        double requested = Amounts.sanitize(plugin, amount);
-        double minimum = plugin.getConfig().getDouble("settings.amount-limits.min-transaction", 0.01);
+        double requested = purseAmount(Amounts.sanitize(plugin, amount));
+        double minimum = purseMinimum();
         if (requested < minimum) {
             return done(OperationResult.fail("amount.too-small", "minimum", money(minimum)));
         }
@@ -776,7 +776,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             return done(OperationResult.fail("account.deposit.bank-full"));
         }
         double principal = round(Math.min(account.balance() + Math.min(amount, space), level.maxBalance()));
-        double charge = round(principal - account.balance());
+        double charge = purseAmount(principal - account.balance());
         if (charge <= 0.0) {
             return done(OperationResult.fail("account.deposit.bank-full"));
         }
@@ -823,8 +823,8 @@ public final class BankService implements Listener, RoyalBankAPI {
 
     private CompletableFuture<OperationResult> withdrawFromAccount(Player purse, UUID accountId, String label, double amount,
                                                                    boolean blocking) {
-        double taken = Amounts.sanitize(plugin, amount);
-        double minimum = plugin.getConfig().getDouble("settings.amount-limits.min-transaction", 0.01);
+        double taken = purseAmount(Amounts.sanitize(plugin, amount));
+        double minimum = purseMinimum();
         if (taken < minimum) {
             return done(OperationResult.fail("amount.too-small", "minimum", money(minimum)));
         }
@@ -1094,7 +1094,7 @@ public final class BankService implements Listener, RoyalBankAPI {
 
     // what a claim does to this account
     private BankDatabase.Change<InterestClaim> interestRule(BankAccount account, long now, boolean manual, boolean payToBank,
-                                                            double rateMultiplier) {
+                                                            double rateMultiplier, int decimals) {
         long cooldownSeconds = interestCooldownHours() * 3600L;
         long nextAllowed = account.lastInterestClaim() + cooldownSeconds;
         if (account.lastInterestClaim() > 0 && now < nextAllowed) {
@@ -1103,11 +1103,11 @@ public final class BankService implements Listener, RoyalBankAPI {
         }
 
         BankLevel level = getEffectiveLevel(account.level());
-        double interest = round(calculateInterest(account.minBalanceSinceClaim(), level, rateMultiplier));
+        double interest = payable(calculateInterest(account.minBalanceSinceClaim(), level, rateMultiplier), decimals);
 
         if (interest <= 0) {
             // keep the cooldown when the balance itself earns nothing, so an auto-claim on an empty bank costs nothing
-            if (round(calculateInterest(account.balance(), level, rateMultiplier)) <= 0) {
+            if (payable(calculateInterest(account.balance(), level, rateMultiplier), decimals) <= 0) {
                 return BankDatabase.Change.none(InterestClaim.of(
                         manual ? OperationResult.success("interest.nothing-earned") : OperationResult.silent()));
             }
@@ -1160,9 +1160,10 @@ public final class BankService implements Listener, RoyalBankAPI {
         boolean payToBank = plugin.getConfig().getBoolean("settings.pay-interest-to-bank", true);
         // read here on the main thread; the claim itself runs on the database thread
         double rateMultiplier = interestMultiplier();
+        int decimals = payToBank ? Amounts.decimals(plugin) : purseDecimals();
         BankDatabase.NewAccount key = personal(player);
         return this.<InterestClaim>save(false, "interest claim for " + key.username(),
-                () -> database.change(key, current -> interestRule(current, now, manual, payToBank, rateMultiplier))).thenCompose(saved -> {
+                () -> database.change(key, current -> interestRule(current, now, manual, payToBank, rateMultiplier, decimals))).thenCompose(saved -> {
             if (saved.isEmpty()) {
                 return done(OperationResult.fail("interest.not-saved"));
             }
@@ -1469,7 +1470,7 @@ public final class BankService implements Listener, RoyalBankAPI {
 
     static double clampInterestMultiplier(double raw, double configuredMax) {
         double max = Double.isFinite(configuredMax) ? Math.max(1.0, configuredMax) : DEFAULT_MAYOR_INTEREST_MAX;
-        return RoyalMayorsHook.clamp(raw, MAYOR_INTEREST_MIN, max);
+        return MayorsModifiers.clamp(raw, MAYOR_INTEREST_MIN, max);
     }
 
     public boolean hasUpgradeUnlocked(Player player) {
@@ -1501,8 +1502,33 @@ public final class BankService implements Listener, RoyalBankAPI {
         if (!Double.isFinite(value)) {
             return 0.0;
         }
-        int decimals = Math.max(0, Math.min(6, plugin.getConfig().getInt("settings.amount-limits.decimal-places", 2)));
-        return BigDecimal.valueOf(value).setScale(decimals, RoundingMode.HALF_UP).doubleValue();
+        return BigDecimal.valueOf(value).setScale(Amounts.decimals(plugin), RoundingMode.HALF_UP).doubleValue();
+    }
+
+    // Money that crosses to or from the purse, rounded down to what the economy keeps: a whole-number economy
+    // asked for 0.5 moves 0 or 1, which would burn or mint the difference. round() first, or 99.999999 becomes 99.
+    private double purseAmount(double value) {
+        return payable(value, purseDecimals());
+    }
+
+    private double payable(double value, int decimals) {
+        double rounded = round(value);
+        return decimals >= Amounts.decimals(plugin) ? rounded : Amounts.roundDown(rounded, decimals);
+    }
+
+    // main thread
+    private int purseDecimals() {
+        return Math.min(Amounts.decimals(plugin), vaultHook.fractionalDigits().orElse(Amounts.decimals(plugin)));
+    }
+
+    // the smallest deposit or withdrawal: the configured minimum, or the economy's smallest coin when that is more
+    private double purseMinimum() {
+        double coin = BigDecimal.ONE.movePointLeft(purseDecimals()).doubleValue();
+        return Math.max(coin, minTransaction());
+    }
+
+    private double minTransaction() {
+        return plugin.getConfig().getDouble("settings.amount-limits.min-transaction", 0.01);
     }
 
     private List<String> getMissingItems(Player player, List<ItemRequirement> requirements) {
