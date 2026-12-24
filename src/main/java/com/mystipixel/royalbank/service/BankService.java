@@ -737,7 +737,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             return new UpgradeView(true, account.level(), "", 0.0, "", getEffectiveLevel(account.level()).maxBalance());
         }
         return new UpgradeView(false, next.level(), next.name(), next.upgradeMoneyCost(),
-                itemCostText(next.itemRequirements()), next.maxBalance());
+                itemCostText(next), next.maxBalance());
     }
 
     @Override
@@ -1370,9 +1370,17 @@ public final class BankService implements Listener, RoyalBankAPI {
                 "level", String.valueOf(nextLevel.level()),
                 "level_name", nextLevel.name(),
                 "money_cost", money(nextLevel.upgradeMoneyCost()),
-                "item_cost", itemCostText(nextLevel.itemRequirements()),
+                "item_cost", itemCostText(nextLevel),
                 "max_balance", money(nextLevel.maxBalance()),
                 "max_interest", money(nextLevel.maxInterest()));
+    }
+
+    // a level whose item lines could not be read says so, rather than look money-only
+    private String itemCostText(BankLevel level) {
+        if (levelManager.isUpgradeDisabled(level.level())) {
+            return messages.get("format.upgrade-unavailable");
+        }
+        return itemCostText(level.itemRequirements());
     }
 
     private String itemCostText(List<ItemRequirement> requirements) {

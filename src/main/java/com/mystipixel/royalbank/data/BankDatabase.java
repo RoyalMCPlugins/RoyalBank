@@ -398,8 +398,9 @@ public final class BankDatabase {
                 return resultSet.next() ? Optional.of(readAccount(resultSet)) : Optional.empty();
             }
         } catch (SQLException exception) {
+            // a failed read must not look like "no account": an export would then hand out an empty snapshot
             plugin.getLogger().severe("Could not load bank account " + uuid + ": " + exception.getMessage());
-            return Optional.empty();
+            throw new AccountLoadException(uuid, exception);
         }
     }
 

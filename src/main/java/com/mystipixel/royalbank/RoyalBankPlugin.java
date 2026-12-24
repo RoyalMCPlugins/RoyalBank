@@ -246,10 +246,12 @@ public final class RoyalBankPlugin extends JavaPlugin {
         metrics.addCustomChart(new SimplePie("upgrade_unlock_enabled", () -> String.valueOf(getConfig().getDouble("settings.upgrade-unlock-combined-balance", 0.0) > 0.0)));
     }
 
-    public void reloadRoyalBank() {
+    /** False when config.yml had no valid levels, so the levels loaded before were kept (or none exist). */
+    public boolean reloadRoyalBank() {
         reloadConfig();
         messageManager.reload();
-        if (!levelManager.reload() && levelManager.getLevels().isEmpty()) {
+        boolean levelsLoaded = levelManager.reload();
+        if (!levelsLoaded && levelManager.getLevels().isEmpty()) {
             getLogger().severe("Reload failed: no valid RoyalBank levels are configured. Keeping plugin enabled, but bank actions may fail until config is fixed.");
         }
         if (bankGui != null) {
@@ -257,6 +259,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
         new ConfigValidator(this, levelManager).validate();
         startBalanceRefresher();
+        return levelsLoaded;
     }
 
     public BankDatabase getDatabase() {

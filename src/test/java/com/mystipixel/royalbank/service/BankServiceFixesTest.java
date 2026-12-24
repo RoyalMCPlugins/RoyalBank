@@ -116,6 +116,17 @@ class BankServiceFixesTest {
         assertFalse(service.getCachedAccount(player.getUniqueId()).isPresent(), "nothing was cached");
         OperationResult deposit = run(service.deposit(player, 100.0));
         assertEquals("account.unavailable", deposit.key());
+        // the busy guard was released, so the next try gets the same answer rather than "busy"
+        assertEquals("account.unavailable", run(service.deposit(player, 100.0)).key());
+        assertEquals("account.unavailable", run(service.upgrade(player)).key());
+    }
+
+    @Test
+    void aDisabledUpgradeIsShownAsUnavailable() {
+        UUID coop = UUID.randomUUID();
+        assertTrue(database.saveAccount(new BankAccount(coop, "Coop", 0.0, 1, 0L, false)));
+        when(levels.isUpgradeDisabled(2)).thenReturn(true);
+        assertEquals("&cUnavailable (config error)", service.getUpgradeView(coop, "Coop").itemsText());
     }
 
     @Test

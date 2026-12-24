@@ -117,8 +117,9 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             messages.send(sender, "permission.admin");
             return true;
         }
-        plugin.reloadRoyalBank();
-        messages.send(sender, "reload-success", "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        boolean levelsLoaded = plugin.reloadRoyalBank();
+        messages.send(sender, levelsLoaded ? "reload-success" : "reload-kept-levels",
+                "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
         // the console already has these in the log
         if (sender instanceof Player) {
             for (String problem : levelManager.getProblems()) {
@@ -268,7 +269,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         }
         bankService.adminAccount(target).whenComplete((account, failure) -> {
             if (failure != null) {
-                messages.send(sender, "account.unavailable");
+                messages.send(sender, "admin.account-unavailable", "player", String.valueOf(target.getName()));
                 return;
             }
             messages.send(sender, "admin.balance-line",
