@@ -27,6 +27,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -42,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 // Effects dispatched here: open_menu, deposit, withdraw, upgrade, confirm_upgrade, claim_interest,
@@ -223,6 +225,27 @@ public final class BankGui implements Listener {
         for (MenuEffect effect : effects) {
             dispatch(player, holder.menuId(), effect);
         }
+    }
+
+    // A drag that ends on menu slots would leave the items in a menu that is thrown away on close.
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInventoryDrag(InventoryDragEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        if (!(top.getHolder() instanceof BankHolder)) {
+            return;
+        }
+        if (touchesTop(event.getRawSlots(), top.getSize())) {
+            event.setCancelled(true);
+        }
+    }
+
+    static boolean touchesTop(Set<Integer> rawSlots, int topSize) {
+        for (int raw : rawSlots) {
+            if (raw >= 0 && raw < topSize) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void dispatch(Player player, String menuId, MenuEffect effect) {
