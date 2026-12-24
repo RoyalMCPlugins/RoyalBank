@@ -196,7 +196,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         CompletableFuture<OperationResult> running;
         try {
             running = work.get();
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError e) {
             busy.exit(key);
             throw e;
         }
@@ -488,9 +488,13 @@ public final class BankService implements Listener, RoyalBankAPI {
         }
     }
 
+    public void logUnansweredPayments() {
+        payments.logUnanswered();
+    }
+
     /** Settles what this server did not finish before it stopped; see {@link PursePayments#checkLeftBehind}. */
-    public CompletableFuture<Integer> checkUnfinishedPayments(String serverId, Executor later) {
-        return payments.checkLeftBehind(serverId, later, payment -> putIntoBank(payment, messages.get("notes.recovered")));
+    public CompletableFuture<Integer> checkUnfinishedPayments(String serverId, long aliveUntil, Executor later) {
+        return payments.checkLeftBehind(serverId, aliveUntil, later, payment -> putIntoBank(payment, messages.get("notes.recovered")));
     }
 
     public CompletableFuture<List<Payment>> unfinishedPayments() {

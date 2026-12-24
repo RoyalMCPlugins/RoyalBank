@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -71,6 +72,8 @@ final class PursePayments {
 
     // a payment this young may still be running on another server
     private static final long LISTED_AFTER_SECONDS = 60L;
+    // a payment that a stopping server interrupted started no longer than this before the stop
+    private static final long INTERRUPTED_WITHIN_SECONDS = 3L;
 
     private final BankDatabase database;
     private final VaultHook vault;
@@ -122,14 +125,22 @@ final class PursePayments {
             if (payment.amount() <= 0.0) {
                 return Optional.empty();
             }
+            // the purse may have changed since the caller looked, and some economies take what is not there
+            boolean enough;
+            try {
+                enough = charge.economy().has(charge.player(), payment.amount());
+            } catch (RuntimeException | LinkageError e) {
+                close(payment);
+                logger.log(Level.SEVERE, "The economy plugin failed; nothing was taken for the " + describe(payment), e);
+                return Optional.of(refused.apply(String.valueOf(e.getMessage())));
+            }
+            if (!enough) {
+                close(payment);
+                return Optional.of(tooPoor);
+            }
             EconomyResponse response;
             try {
-                // the purse may have changed since the caller looked, and some economies take what is not there
-                if (!charge.economy().has(charge.player(), payment.amount())) {
-                    close(payment);
-                    return Optional.of(tooPoor);
-                }
-                response = charge.economy().withdrawPlayer(charge.player(), payment.amount());
+                response = Objects.requireNonNull(charge.economy().withdrawPlayer(charge.player(), payment.amount()), "no response");
             } catch (RuntimeException | LinkageError e) {
                 hold(payment, "the economy plugin failed while taking it from the purse", e);
                 return Optional.of(OperationResult.fail("payment.held", "amount", money.apply(payment.amount())));
@@ -218,7 +229,7 @@ final class PursePayments {
         }
         EconomyResponse response;
         try {
-            response = economy.depositPlayer(player, payment.amount());
+            response = Objects.requireNonNull(economy.depositPlayer(player, payment.amount()), "no response");
         } catch (RuntimeException | LinkageError e) {
             hold(payment, "the economy plugin failed while paying it to the purse", e);
             return new Payout(Optional.empty(), String.valueOf(e.getMessage()));
@@ -331,6 +342,15 @@ final class PursePayments {
         }
     }
 
+    /** At shutdown, when the last attempts are over. */
+    void logUnanswered() {
+        if (!retries.isEmpty()) {
+            logger.severe("RoyalBank: the database did not answer for " + retries.size() + " payment(s) of players "
+                    + retries.values().stream().map(retry -> retry.player().toString()).distinct().toList()
+                    + ". Those that are recorded are looked at after the next start: /bank admin payments");
+        }
+    }
+
     boolean hasRetries() {
         return !retries.isEmpty();
     }
@@ -345,15 +365,19 @@ final class PursePayments {
      * and changes a purse: each payment gets one look, and what that does not settle is marked for staff. later
      * runs the second half: at once on SQLite, after a while on a shared database, where a copied server id could
      * make another server's running payment look like one of ours.
+     *
+     * @param aliveUntil when this server last ran, in epoch seconds. The purse may have changed after a payment
+     *                   that is older than that, so it says nothing about it.
      */
-    CompletableFuture<Integer> checkLeftBehind(String serverId, Executor later,
+    CompletableFuture<Integer> checkLeftBehind(String serverId, long aliveUntil, Executor later,
                                                Function<Payment, CompletableFuture<Boolean>> putIntoBank) {
         server = serverId;
         long now = Instant.now().getEpochSecond();
         CompletableFuture<Integer> result = new CompletableFuture<>();
         db.run(false, "read unfinished payments", database::openPayments).thenCompose(payments -> {
             List<Seen> seen = payments.stream().filter(payment -> payment.server().equals(serverId))
-                    .map(payment -> new Seen(payment, judge(payment))).toList();
+                    .map(payment -> new Seen(payment, payment.createdAt() + INTERRUPTED_WITHIN_SECONDS < aliveUntil
+                            ? Payment.Verdict.UNCLEAR : judge(payment))).toList();
             int others = (int) payments.stream().filter(payment -> !payment.server().equals(serverId)
                     && payment.createdAt() <= now - LISTED_AFTER_SECONDS).count();
             return db.run(false, "mark unfinished payments", () -> {
@@ -452,7 +476,8 @@ final class PursePayments {
         long before = Instant.now().getEpochSecond() - LISTED_AFTER_SECONDS;
         return db.run(false, "read unfinished payments", database::openPayments).thenApply(payments -> {
             List<Payment> old = payments.stream()
-                    .filter(payment -> payment.createdAt() <= before && !retries.containsKey(payment.id())).toList();
+                    .filter(payment -> (payment.createdAt() <= before || payment.state() == Payment.State.HELD
+                            || payment.state() == Payment.State.OWED) && !retries.containsKey(payment.id())).toList();
             waitingForStaff = old.size();
             return old;
         });

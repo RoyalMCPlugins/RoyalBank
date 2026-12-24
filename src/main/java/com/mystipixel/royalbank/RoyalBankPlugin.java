@@ -32,10 +32,13 @@ import org.bukkit.event.server.ServiceRegisterEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 public final class RoyalBankPlugin extends JavaPlugin {
@@ -254,6 +257,9 @@ public final class RoyalBankPlugin extends JavaPlugin {
             // actions in flight still finish, including a payout or a put-back that follows their transaction
             mainQueue.finish(dbExecutor, SHUTDOWN_TIMEOUT);
         }
+        if (bankService != null) {
+            bankService.logUnansweredPayments();
+        }
         if (textInput != null) {
             textInput.shutdown();
         }
@@ -269,15 +275,20 @@ public final class RoyalBankPlugin extends JavaPlugin {
     // one tick in, so every economy plugin is up and nobody has joined yet
     private void checkUnfinishedPayments() {
         String serverId;
+        long lastAlive;
         try {
             serverId = ServerId.resolve(null, getDataFolder().toPath());
+            lastAlive = Files.getLastModifiedTime(getDataFolder().toPath().resolve(ServerId.FILE_NAME)).to(TimeUnit.SECONDS);
         } catch (IOException | IllegalArgumentException exception) {
             getLogger().log(Level.WARNING, "Could not read " + ServerId.FILE_NAME + "; payments an earlier crash left"
                     + " unfinished are not looked at. See /bank admin payments.", exception);
             return;
         }
         long wait = database.type() == BankDatabase.Type.MYSQL ? 20L * 60 : 1L;
-        getServer().getScheduler().runTask(this, () -> bankService.checkUnfinishedPayments(serverId,
+        // the file's time tells the next start when this server last ran
+        File heartbeat = new File(getDataFolder(), ServerId.FILE_NAME);
+        getServer().getScheduler().runTaskTimer(this, () -> heartbeat.setLastModified(System.currentTimeMillis()), 1L, 20L);
+        getServer().getScheduler().runTask(this, () -> bankService.checkUnfinishedPayments(serverId, lastAlive,
                 work -> getServer().getScheduler().runTaskLater(this, work, wait)));
     }
 

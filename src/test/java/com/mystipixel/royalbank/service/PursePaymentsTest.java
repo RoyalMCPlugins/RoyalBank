@@ -279,7 +279,7 @@ class PursePaymentsTest {
     }
 
     private static int check(Server server) {
-        return server.threads.run(server.service.checkUnfinishedPayments("here", Runnable::run));
+        return server.threads.run(server.service.checkUnfinishedPayments("here", 0L, Runnable::run));
     }
 
     // purse and both accounts, corrected for what an upgrade costs and interest adds
@@ -470,6 +470,17 @@ class PursePaymentsTest {
         server.threads.settle();
         assertEquals(1, server.service.paymentsWaitingForStaff());
         assertEquals(Payment.State.HELD, server.database.openPayments().getFirst().state());
+    }
+
+    // the record outlived its payment because the database was away; the purse went on without it
+    @Test
+    void aPaymentFromWellBeforeTheStopIsLeftToStaff() throws Exception {
+        Server server = server("older");
+        server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.WITHDRAW,
+                Payment.State.OPEN, 300.0, PURSE, "TestCoins", 1_000L));
+        assertEquals(1, server.threads.run(server.service.checkUnfinishedPayments("here", 1_010L, Runnable::run)));
+        assertEquals(BANK, server.stored(STEVE), 1e-9);
+        assertEquals(1, server.database.openPayments().size());
     }
 
     @Test
