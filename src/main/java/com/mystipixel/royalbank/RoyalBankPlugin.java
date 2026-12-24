@@ -214,7 +214,13 @@ public final class RoyalBankPlugin extends JavaPlugin {
             return;
         }
         try {
-            bankService.setAuditSink(new com.mystipixel.royalbank.hooks.EconGuardAuditSink(getLogger()));
+            var sink = new com.mystipixel.royalbank.hooks.EconGuardAuditSink(getLogger());
+            if (!sink.isBound()) {
+                getLogger().warning("EconGuard is installed but has no record(...) bridge this RoyalBank version knows"
+                        + " (update EconGuard); using RoyalBank's built-in anti-abuse instead.");
+                return;
+            }
+            bankService.setAuditSink(sink);
             getLogger().info("EconGuard detected; reporting bank activity to the central anti-abuse core.");
         } catch (Throwable throwable) {
             getLogger().warning("EconGuard present but its hook failed to load (" + throwable.getMessage()
@@ -243,8 +249,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
     public void reloadRoyalBank() {
         reloadConfig();
         messageManager.reload();
-        levelManager.reload();
-        if (levelManager.getLevels().isEmpty()) {
+        if (!levelManager.reload() && levelManager.getLevels().isEmpty()) {
             getLogger().severe("Reload failed: no valid RoyalBank levels are configured. Keeping plugin enabled, but bank actions may fail until config is fixed.");
         }
         if (bankGui != null) {

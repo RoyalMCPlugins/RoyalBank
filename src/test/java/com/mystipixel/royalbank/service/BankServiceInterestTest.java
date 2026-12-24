@@ -83,6 +83,7 @@ class BankServiceInterestTest {
         VaultHook vault = mock(VaultHook.class);
         when(vault.getEconomy()).thenReturn(economy);
         service = new BankService(plugin, database, levels, vault, messages, threads.db);
+        service.minimumInterestCooldownHours = 0L;
         service.setAuditSink((uuid, username, action, amount, oldBalance, newBalance, incoming, counterparty, counterpartyName) -> {
             if (action.startsWith("interest")) {
                 interestPaid.add(amount);

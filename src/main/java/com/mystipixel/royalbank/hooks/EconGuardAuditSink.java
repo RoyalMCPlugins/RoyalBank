@@ -33,6 +33,11 @@ public final class EconGuardAuditSink implements AuditSink {
         this.bridge = resolved;
     }
 
+    /** False when EconGuard has no matching record(...) bridge, so nothing would be reported. */
+    public boolean isBound() {
+        return bridge != null;
+    }
+
     @Override
     public void record(UUID uuid, String username, String action, double amount, double oldBalance, double newBalance,
                        boolean incoming, UUID counterparty, String counterpartyName) {

@@ -42,8 +42,10 @@ class MessageRenderTest {
                 messages.get("transfer.sender-playtime", "hours", "5"));
         assertEquals("&c" + "That player" + " hasn't played &f" + "5" + "h&c yet, so they can't receive bank transfers.",
                 messages.get("transfer.recipient-playtime", "player", messages.get("transfer.unknown-recipient"), "hours", "5"));
-        assertEquals("&c" + "Steve" + "'s bank cannot hold that much - they only have " + MONEY + " of space.",
+        assertEquals("&c" + "Steve" + "'s bank cannot hold that much right now.",
                 messages.get("transfer.recipient-full", "player", "Steve", "space", MONEY));
+        assertEquals("&a" + "Steve" + " &atransferred " + MONEY + " &ato your bank.",
+                messages.get("transfer.received", "player", "Steve", "amount", MONEY, "balance", OTHER));
         assertEquals("&aTransferred " + MONEY + " &ato " + "Steve" + "&a's bank.",
                 messages.get("transfer.success", "amount", MONEY, "player", "Steve"));
         assertEquals("&cBank upgrades unlock once your purse and bank have at least " + MONEY + " &ccombined.",

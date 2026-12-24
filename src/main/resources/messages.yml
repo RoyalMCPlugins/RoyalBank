@@ -2,6 +2,8 @@ prefix: "&6&lRoyalBank &8» &r"
 no-permission: "&cYou do not have permission to do that."
 player-only: "Only players can use player bank commands. Use /bank admin for staff tools."
 reload-success: "&aRoyalBank reloaded. Loaded levels: {levels}"
+# One line per config problem found by /bank reload (sent to players; the console has them in the log).
+reload-problem: "&e{problem}"
 unknown-command: "&cUnknown subcommand. Use /bank, /bank deposit, /bank withdraw, /bank upgrade, /bank interest, /bank info, or /bank admin."
 # Shown when a player starts a bank action while their last one is still being saved.
 general:
@@ -111,9 +113,12 @@ transfer:
   # {player} in recipient-playtime when the recipient's name is not known.
   unknown-recipient: "That player"
   not-enough-money: "&cYour bank does not have that much money to transfer."
-  recipient-full: "&c{player}'s bank cannot hold that much - they only have {space} of space."
+  # {space} (the recipient's free bank space) is also available, but it reveals their balance.
+  recipient-full: "&c{player}'s bank cannot hold that much right now."
   not-saved: "&cThe transfer could not be saved; no money was moved. Please try again."
   success: "&aTransferred {amount} &ato {player}&a's bank."
+  # Sent to the recipient when they are online. Placeholders: {player} (sender), {amount}, {balance}.
+  received: "&a{player} &atransferred {amount} &ato your bank."
   # Transfers at or above settings.transfer.confirm-threshold ask for /bank transfer confirm.
   confirm-large: "&eLarge transfer: &f{amount} &eto &f{player}&e."
   confirm-hint: "&7Type &f/bank transfer confirm &7within {seconds}s to send, or &f/bank transfer cancel&7."
@@ -124,6 +129,8 @@ transfer:
 
 upgrade:
   max-level: "&eYour bank is already at the maximum level."
+  # The upgrade-cost.items of the next level could not be read, so staff must fix config.yml first.
+  unavailable: "&cThis upgrade is unavailable right now. Please tell staff."
   locked: "&cBank upgrades unlock once your purse and bank have at least {required} &ccombined."
   not-enough-money: "&cYou need {cost} &cto upgrade."
   missing-items: "&cMissing upgrade items: &f{items}"
@@ -150,6 +157,8 @@ interest:
 # Errors returned to plugins that run a shared bank through the RoyalBank API (e.g. RoyalSkyblock coop
 # banks). Errors not listed here use the deposit/withdraw/upgrade keys above.
 account:
+  # The bank account could not be read (database down or slow). Nothing was changed.
+  unavailable: "&cYour bank is unavailable right now. Please try again in a moment."
   deposit:
     bank-full: "&cThe bank is full. Upgrade it to store more."
     not-enough-money: "&cYou don't have enough money to deposit that."

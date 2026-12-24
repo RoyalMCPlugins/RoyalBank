@@ -203,7 +203,8 @@ levels:
     upgrade-cost:
       money: 50000000.0
       items:
-        - "ecoitems:enchanted_gold_block:50"
+        # Hypixel-style with EcoItems (create the item first): ecoitems:enchanted_gold_block:50
+        - "minecraft:DIAMOND_BLOCK:64"
   6:
     name: "Luxurious Account"
     max-balance: 6000000000.0
@@ -237,7 +238,8 @@ levels:
     upgrade-cost:
       money: 100000000.0
       items:
-        - "ecoitems:enchanted_gold_block:100"
+        # Hypixel-style with EcoItems (create the item first): ecoitems:enchanted_gold_block:100
+        - "minecraft:EMERALD_BLOCK:128"
   7:
     name: "Palatial Account"
     max-balance: 60000000000.0
@@ -275,5 +277,8 @@ levels:
     upgrade-cost:
       money: 200000000.0
       items:
-        - "ecoitems:enchanted_gold_block:200"
-        - "ecoitems:palatial_bank_core:1"
+        # Hypixel-style with EcoItems (create the items first):
+        #   - "ecoitems:enchanted_gold_block:200"
+        #   - "ecoitems:palatial_bank_core:1"
+        - "minecraft:NETHERITE_BLOCK:16"
+        - "minecraft:NETHER_STAR:1"
