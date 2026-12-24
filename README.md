@@ -148,6 +148,9 @@ the main thread, in `com.mystipixel.royalbank.api.event`:
 - `BankInterestEvent`: a claim is about to run; cancel it or change its multiplier.
 - `BankUpgradeEvent`: an account was upgraded.
 
+A listener that wants to move more money for the same player must do it a tick later; until the action that fired the
+event ends, the bank answers `general.busy`. Use `swapAccountAsync` to switch a player between profiles.
+
 ## Interest & bonuses
 
 - Interest is **claim-driven**. With `interest.auto-pay: true` it is also claimed for online players when their

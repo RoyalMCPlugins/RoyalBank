@@ -225,7 +225,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
     }
 
     private void handleInterest(Player player) {
-        reply(player, bankService.claimInterest(player, true));
+        withFreshAccount(player, () -> reply(player, bankService.claimInterest(player, true)));
     }
 
     private void handleTransfer(Player player, String[] args) {

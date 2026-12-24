@@ -39,6 +39,7 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
@@ -320,11 +321,34 @@ class BankFeaturesTest {
         bukkit.when(() -> Bukkit.getOfflinePlayer(steve.getUniqueId())).thenReturn(steve);
         var snapshot = run(service.exportAccountAsync(steve.getUniqueId()));
         assertEquals(50.0, snapshot.balance());
-        assertTrue(run(service.importAccountAsync(steve.getUniqueId(),
+        assertEquals(snapshot, run(service.swapAccountAsync(steve.getUniqueId(),
                 new com.mystipixel.royalbank.api.BankSnapshot(75.0, 1, 5L, true))));
         assertEquals(75.0, balance(steve));
         assertEquals(75.0, service.getAccount(steve).balance());
         assertEquals("Steve", database.getAccount(steve.getUniqueId()).orElseThrow().username());
         assertFalse(run(service.depositToBank(steve, 0.001)).success());
+    }
+
+    @Test
+    void aProfileImportThatIsNotSavedThrows() {
+        bukkit.when(() -> Bukkit.getOfflinePlayer(steve.getUniqueId())).thenReturn(steve);
+        account(steve, 50.0);
+        database.close();
+        var other = new com.mystipixel.royalbank.api.BankSnapshot(75.0, 1, 5L, true);
+        assertThrows(IllegalStateException.class, () -> service.importAccount(steve.getUniqueId(), other));
+        assertThrows(java.util.concurrent.CompletionException.class, () -> run(service.swapAccountAsync(steve.getUniqueId(), other)));
+    }
+
+    @Test
+    void anAutoPayStoppedByAPluginIsNotTriedEveryMinute() {
+        account(steve, 10_000.0);
+        bukkit.when(Bukkit::getOnlinePlayers).thenReturn(List.of(steve));
+        onEvent = event -> ((BankInterestEvent) event).setCancelled(true);
+        service.payDueInterest();
+        threads.settle();
+        service.payDueInterest();
+        threads.settle();
+        assertEquals(1, events.size());
+        assertEquals(10_000.0, balance(steve));
     }
 }

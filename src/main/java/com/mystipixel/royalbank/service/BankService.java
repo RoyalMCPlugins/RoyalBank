@@ -88,6 +88,7 @@ public final class BankService implements Listener, RoyalBankAPI {
     private static final long PRELOAD_KEEP_NANOS = TimeUnit.MINUTES.toNanos(1);
     private static final int PRUNE_BATCH = 200;
     private static final int NOTICE_LINES = 5;
+    private static final long AUTO_PAY_RETRY_SECONDS = 3600L;
     private static final String MAYOR_UPGRADE_KEY = "upgrade_cost";
 
     private static final Pattern PERCENT = Pattern.compile("\\d{1,3}(?:\\.\\d+)?%");
@@ -108,6 +109,7 @@ public final class BankService implements Listener, RoyalBankAPI {
     // one action at a time per player (the purse for shared accounts)
     private final BusyGuard<UUID> busy = new BusyGuard<>();
     private final Map<UUID, Preloaded> preloaded = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> autoPayRetryAt = new ConcurrentHashMap<>();
     private volatile boolean closed;
 
     private record Preloaded(BankAccount account, long loadedAt) {
@@ -353,6 +355,7 @@ public final class BankService implements Listener, RoyalBankAPI {
     public void unloadAccount(UUID uuid) {
         cache.remove(uuid);
         preloaded.remove(uuid);
+        autoPayRetryAt.remove(uuid);
     }
 
     /**
@@ -635,7 +638,8 @@ public final class BankService implements Listener, RoyalBankAPI {
                     : onDb("read playtime of " + recipient.getUniqueId(), () -> playtimeHours(recipient));
             String name = recipient.getName() != null ? recipient.getName() : messages.get("transfer.unknown-recipient");
             refused = hours.thenApply(played -> played < minHours
-                    ? OperationResult.fail("transfer.recipient-playtime", "player", name, "hours", required) : null);
+                    ? OperationResult.fail("transfer.recipient-playtime", "player", name, "hours", required) : null)
+                    .exceptionally(failure -> OperationResult.fail("transfer.not-saved"));
         }
         return refused.thenCompose(refusal -> refusal != null ? done(refusal) : sendTransfer(sender, recipient, amount));
     }
@@ -722,28 +726,37 @@ public final class BankService implements Listener, RoyalBankAPI {
     private CompletableFuture<BankSnapshot> exportAccount(UUID playerId, boolean blocking) {
         return onDb(blocking, "export bank account " + playerId, () -> database.getAccount(playerId))
                 .thenApply(account -> account
-                        .map(a -> new BankSnapshot(a.balance(), a.level(), a.lastInterestClaim(), a.bonusClaimed()))
+                        .map(BankService::snapshotOf)
                         .orElseGet(() -> new BankSnapshot(0.0, levelManager.getStartingLevel(), 0L, false)));
     }
 
     @Override
     public void importAccount(UUID playerId, BankSnapshot snapshot) {
-        importAccount(playerId, snapshot, true).join();
+        // a profile swap must not carry on as if the balance had been replaced
+        if (replaceAccount(playerId, snapshot, true).join().isEmpty()) {
+            throw new IllegalStateException("Could not save bank account " + playerId);
+        }
     }
 
     @Override
-    public CompletableFuture<Boolean> importAccountAsync(UUID playerId, BankSnapshot snapshot) {
-        return importAccount(playerId, snapshot, false);
+    public CompletableFuture<BankSnapshot> swapAccountAsync(UUID playerId, BankSnapshot snapshot) {
+        return replaceAccount(playerId, snapshot, false).thenApply(before -> before.orElseThrow(
+                () -> new IllegalStateException("Could not save bank account " + playerId)));
     }
 
-    private CompletableFuture<Boolean> importAccount(UUID playerId, BankSnapshot snapshot, boolean blocking) {
+    // the state before, from the same locked transaction that writes the new one; empty when it was not saved
+    private CompletableFuture<Optional<BankSnapshot>> replaceAccount(UUID playerId, BankSnapshot snapshot, boolean blocking) {
         BankDatabase.NewAccount key = new BankDatabase.NewAccount(playerId, nameOf(playerId), snapshot.level(), false);
-        return save(blocking, "import bank account " + playerId, () -> database.change(key, current -> BankDatabase.Change.write(
-                    new BankAccount(playerId, current.username(), round(snapshot.balance()), snapshot.level(),
-                            snapshot.lastInterestClaim(), snapshot.bonusClaimed()), List.of(), Boolean.TRUE))).thenApply(saved -> {
+        return this.<BankSnapshot>save(blocking, "import bank account " + playerId, () -> database.change(key, current ->
+                BankDatabase.Change.write(new BankAccount(playerId, current.username(), round(snapshot.balance()), snapshot.level(),
+                        snapshot.lastInterestClaim(), snapshot.bonusClaimed()), List.of(), snapshotOf(current)))).thenApply(saved -> {
             saved.ifPresent(change -> cacheIfOnline(change.account()));
-            return saved.isPresent();
+            return saved.map(BankDatabase.Change::result);
         });
+    }
+
+    private static BankSnapshot snapshotOf(BankAccount account) {
+        return new BankSnapshot(account.balance(), account.level(), account.lastInterestClaim(), account.bonusClaimed());
     }
 
     @Override
@@ -1062,7 +1075,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         }
         double multiplier = MayorsModifiers.clamp(mayors.serverMultiplier(MAYOR_UPGRADE_KEY), 0.5, 2.0);
         return new BankLevel(level.level(), level.name(), level.maxBalance(), level.dailyInterestPercent(), level.maxInterest(),
-                round(level.upgradeMoneyCost() * multiplier), level.itemRequirements(), level.interestTranches());
+                purseAmount(level.upgradeMoneyCost() * multiplier), level.itemRequirements(), level.interestTranches());
     }
 
     // takes back a saved upgrade whose items were gone by the time they were to be removed
@@ -1217,6 +1230,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             if (stillHasItems(player, nextLevel.itemRequirements())) {
                 removeItems(player, nextLevel.itemRequirements());
                 cacheIfOnline(saved.get().account());
+                call(() -> new BankUpgradeEvent(player, player.getUniqueId(), nextLevel.level(), nextLevel.upgradeMoneyCost()));
                 return done(saved.get().result().result());
             }
             return this.<Boolean>save(false, "undo upgrade for " + key.username(), () -> database.change(key, current ->
@@ -1312,9 +1326,13 @@ public final class BankService implements Listener, RoyalBankAPI {
         // read here on the main thread; the claim itself runs on the database thread
         double baseMultiplier = interestMultiplier(player);
         Optional<BankAccount> cached = cache.get(player.getUniqueId());
+        // refused here without bothering other plugins; every claim that reaches the database had its event
+        if (cached.isPresent() && !cooldownOver(cached.get(), now)) {
+            return done(OperationResult.fail("interest.cooldown", "time",
+                    formatDuration(cached.get().lastInterestClaim() + interestCooldownHours() * 3600L - now)));
+        }
         double eventMultiplier = 1.0;
-        // a claim that is still cooling down is refused below without bothering other plugins
-        if (Bukkit.getServer() != null && (cached.isEmpty() || cooldownOver(cached.get(), now))) {
+        if (Bukkit.getServer() != null) {
             double expected = cached.map(account -> round(calculateInterest(account.minBalanceSinceClaim(),
                     getEffectiveLevel(account.level()), baseMultiplier))).orElse(0.0);
             BankInterestEvent event = new BankInterestEvent(player, expected, manual);
@@ -1368,10 +1386,20 @@ public final class BankService implements Listener, RoyalBankAPI {
                 continue;
             }
             BankLevel level = getEffectiveLevel(account.level());
-            boolean full = plugin.getConfig().getBoolean("settings.pay-interest-to-bank", true) && account.balance() >= level.maxBalance();
-            if (!full && round(calculateInterest(account.balance(), level, interestMultiplier(player))) > 0.0) {
-                claimInterest(player, false).thenAccept(interest -> announceInterest(player, interest, 0L));
+            boolean toBank = plugin.getConfig().getBoolean("settings.pay-interest-to-bank", true);
+            int decimals = toBank ? Amounts.decimals(plugin) : purseDecimals();
+            if ((toBank && account.balance() >= level.maxBalance())
+                    || payable(calculateInterest(account.balance(), level, interestMultiplier(player)), decimals) <= 0.0
+                    || autoPayRetryAt.getOrDefault(player.getUniqueId(), 0L) > now) {
+                continue;
             }
+            claimInterest(player, false).thenAccept(interest -> {
+                announceInterest(player, interest, 0L);
+                // stopped by a plugin or refused by the economy: not again every minute
+                if (interest.key() == null || !interest.success() && !interest.key().equals("general.busy")) {
+                    autoPayRetryAt.put(player.getUniqueId(), now + AUTO_PAY_RETRY_SECONDS);
+                }
+            });
         }
     }
 

@@ -23,7 +23,11 @@ public interface RoyalBankAPI {
     /** Copy a player's current account state (creating a fresh one if absent). Blocks; see the class notes. */
     BankSnapshot exportAccount(UUID playerId);
 
-    /** Overwrite a player's account with the given snapshot (and refresh RoyalBank's cache). Blocks. */
+    /**
+     * Overwrite a player's account with the given snapshot (and refresh RoyalBank's cache). Blocks.
+     *
+     * @throws IllegalStateException when it was not saved
+     */
     void importAccount(UUID playerId, BankSnapshot snapshot);
 
     /** Reset a player's account to a fresh starting account (new profile). Blocks. */
@@ -34,11 +38,12 @@ public interface RoyalBankAPI {
         return CompletableFuture.completedFuture(exportAccount(playerId));
     }
 
-    /** {@link #importAccount} without blocking; completes on the main thread, with false when it was not saved. */
-    default CompletableFuture<Boolean> importAccountAsync(UUID playerId, BankSnapshot snapshot) {
-        importAccount(playerId, snapshot);
-        return CompletableFuture.completedFuture(true);
-    }
+    /**
+     * Replaces a player's account and returns what it held, in one step, so nothing the player does in between is
+     * lost or counted twice. Use this for a profile swap; do not export and import with ticks in between.
+     * Completes on the main thread, exceptionally when nothing was saved.
+     */
+    CompletableFuture<BankSnapshot> swapAccountAsync(UUID playerId, BankSnapshot snapshot);
 
     /** From the player's purse to their own bank, with every check and message of /bank deposit. */
     CompletableFuture<BankResult> depositToBank(Player player, double amount);

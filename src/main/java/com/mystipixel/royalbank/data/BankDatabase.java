@@ -175,6 +175,7 @@ public final class BankDatabase {
 
     // each step checks before it changes anything: on MySQL a server that dies half way runs it again
     private void migrate() throws SQLException {
+        boolean firstStart = !hasAccountsTable();
         int before = new SchemaVersion(db, "royalbank").ensure(SCHEMA_VERSION, (connection, dialect, from, to) -> {
             if (from < 1) {
                 createTables(connection);
@@ -184,7 +185,7 @@ public final class BankDatabase {
         if (before < SCHEMA_VERSION) {
             plugin.getLogger().info("Database schema migrated from version " + before + " to " + SCHEMA_VERSION + ".");
         }
-        warnAboutLeftBehindFile(before);
+        warnAboutLeftBehindFile(firstStart);
         // NULL means "not known yet" (a row written without the column) and starts at the current balance
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
@@ -192,10 +193,16 @@ public final class BankDatabase {
         }
     }
 
+    private boolean hasAccountsTable() throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            return hasColumn(connection, "player_banks", "uuid");
+        }
+    }
+
     // "mariadb" used to be read as SQLite, and a switch to MySQL starts empty; either looks like lost balances
-    private void warnAboutLeftBehindFile(int schemaBefore) {
+    private void warnAboutLeftBehindFile(boolean firstStart) {
         File file = new File(plugin.getDataFolder(), DEFAULT_SQLITE_FILE);
-        if (mysql() && schemaBefore == 0 && file.length() > 0) {
+        if (mysql() && firstStart && file.length() > 0) {
             plugin.getLogger().warning("This MySQL database had no RoyalBank tables, so every account starts empty."
                     + " The accounts in " + file.getName() + " are not copied over; set storage.type to sqlite to use them again.");
         }
