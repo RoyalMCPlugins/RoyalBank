@@ -22,7 +22,7 @@ softdepend:
 commands:
   bank:
     description: RoyalBank player banking command.
-    usage: /bank [balance|deposit|withdraw|transfer|upgrade|interest|reload|admin]
+    usage: /bank [balance|deposit|withdraw|transfer|upgrade|interest|top|reload|admin]
     aliases: [royalbank, rb]
 permissions:
   royalbank.use:
@@ -35,6 +35,9 @@ permissions:
     description: Transfer bank money to another player.
     default: true
   royalbank.upgrade:
+    default: true
+  royalbank.top:
+    description: See /bank top, when the leaderboard is enabled.
     default: true
   royalbank.admin:
     default: op

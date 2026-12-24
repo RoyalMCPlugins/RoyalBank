@@ -33,9 +33,11 @@ Player commands:
 ```text
 /bank
 /bank balance
-/bank deposit <amount>
-/bank withdraw <amount>
+/bank deposit <amount|all|half|25%>
+/bank withdraw <amount|all|half|25%>
 /bank transfer <player> <amount>
+/bank transfer toggle
+/bank top [page]          (when leaderboard.enabled is true)
 /bank upgrade
 /bank interest
 /bank info
@@ -51,7 +53,7 @@ Admin commands:
 /bank admin removebalance <player> <amount>
 /bank admin setlevel <player> <level>
 /bank admin reset <player> [confirm]
-/bank admin transactions <player>
+/bank admin transactions <player> [page] [type]
 /bank admin backup
 /bank admin flags [clear]
 ```
@@ -64,6 +66,8 @@ royalbank.deposit   default: true
 royalbank.withdraw  default: true
 royalbank.upgrade   default: true
 royalbank.transfer  default: true
+royalbank.top       default: true
+royalbank.interest.<name>   higher interest, see interest.permission-multipliers
 royalbank.admin     default: op
 royalbank.alerts    default: op
 ```
@@ -126,11 +130,31 @@ If PlaceholderAPI is installed, RoyalBank registers these placeholders:
 %royalbank_interest_time%
 %royalbank_max_interest%
 %royalbank_combined_balance%
+%royalbank_balance_short%
+%royalbank_rank%
+%royalbank_top_<n>_name%
+%royalbank_top_<n>_balance%
+%royalbank_top_<n>_balance_short%
 ```
+
+The rank and top placeholders need `leaderboard.enabled: true`; they show `-` for a place nobody holds.
+
+## For other plugins
+
+`RoyalBankAPI` is registered with Bukkit's `ServicesManager`. Prefer the `Async` methods. These events are fired on
+the main thread, in `com.mystipixel.royalbank.api.event`:
+
+- `BankTransactionEvent`: money in an account changed (deposit, withdraw, transfer, interest, admin, shared accounts).
+- `BankInterestEvent`: a claim is about to run; cancel it or change its multiplier.
+- `BankUpgradeEvent`: an account was upgraded.
+
+A listener that wants to move more money for the same player must do it a tick later; until the action that fired the
+event ends, the bank answers `general.busy`. Use `swapAccountAsync` to switch a player between profiles.
 
 ## Interest & bonuses
 
-- Interest is **claim-driven**, not paid by a background timer. Players receive it on join (if
+- Interest is **claim-driven**. With `interest.auto-pay: true` it is also claimed for online players when their
+  cooldown ends. Players receive it on join (if
   `settings.interest-on-join` is true) and via `/bank interest` or the GUI button, subject to
   `settings.interest-cooldown-hours`. The cooldown is only consumed when interest is actually paid,
   so an empty or full bank does not "waste" a claim.

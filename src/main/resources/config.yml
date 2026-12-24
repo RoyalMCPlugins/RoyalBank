@@ -41,11 +41,29 @@ settings:
     # Hours of playtime both sender and recipient need. Keep it equal to RoyalTrade's
     # min-playtime-hours, or RMT alts just move money through the bank. 0 = off.
     min-playtime-hours: 0.0
+    # Tell players at their next join about transfers they received while offline.
+    notify-offline: true
+  # true: a RoyalMayors "upgrade_cost" perk also changes the money cost of bank upgrades (x0.5 to x2).
+  mayor-upgrade-cost: false
 
 # RoyalMayors perks. A mayor can raise (or lower) the interest rate; this is the most it can multiply it by.
 # The lowest is always x0.5. max-daily-interest and each level's max-interest still cap every claim.
 interest:
   mayor-multiplier-max: 2.0
+  # true: players who are online when their cooldown ends get their interest by themselves, without /bank interest.
+  auto-pay: false
+  # A higher interest rate for players with the permission royalbank.interest.<name>. The highest one counts, and
+  # the caps still apply. Operators have every permission. Example:
+  #   permission-multipliers:
+  #     vip: 1.25
+  permission-multipliers: {}
+
+# /bank top and the %royalbank_rank% and %royalbank_top_<n>_...% placeholders. Everyone can then see the names and
+# balances of the richest players.
+leaderboard:
+  enabled: false
+  size: 100
+  refresh-seconds: 300
 
 transactions:
   max-per-player: 100
@@ -129,7 +147,7 @@ levels:
     upgrade-cost:
       money: 5000000.0
       items:
-        # Supported shorthand format: <namespace>:<id>:<amount>
+        # Format: <namespace>:<id>:<amount>, or the eco way "<namespace>:<id> <amount>". Items of any eco plugin work.
         # Vanilla example: minecraft:GOLD_BLOCK:64
         # EcoItems example: ecoitems:enchanted_gold_block:64
         - "minecraft:GOLD_BLOCK:64"

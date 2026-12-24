@@ -45,6 +45,18 @@ public final class EcoHook {
         return null;
     }
 
+    /** Whether eco knows this id and the item is it. */
+    public boolean matches(ItemStack item, String id) {
+        if (!present) {
+            return false;
+        }
+        try {
+            return Items.lookup(id).matches(item);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     // eco config ids vary: ecoitems:, ecoitem: or the bare id
     private static String[] lookupCandidates(String id) {
         int colon = id.indexOf(':');

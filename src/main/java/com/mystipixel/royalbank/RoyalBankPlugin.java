@@ -3,6 +3,7 @@ package com.mystipixel.royalbank;
 import com.mystipixel.royalbank.command.BankCommand;
 import com.mystipixel.royalbank.service.BalanceRefresher;
 import com.mystipixel.royalbank.service.BankService;
+import com.mystipixel.royalbank.service.Leaderboard;
 import com.mystipixel.royalbank.config.ConfigValidator;
 import com.mystipixel.royalbank.config.LevelManager;
 import com.mystipixel.royalbank.data.BankDatabase;
@@ -28,6 +29,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.server.ServiceRegisterEvent;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitTask;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -48,6 +50,8 @@ public final class RoyalBankPlugin extends JavaPlugin {
     private MainQueue mainQueue;
     private DbExecutor dbExecutor;
     private BalanceRefresher balanceRefresher;
+    private Leaderboard leaderboard;
+    private BukkitTask interestTimer;
     private BankGui bankGui;
     private TextInput textInput;
     private MessageManager messageManager;
@@ -146,8 +150,11 @@ public final class RoyalBankPlugin extends JavaPlugin {
         this.bankGui = new BankGui(this, bankService, textInput);
         new ConfigValidator(this, levelManager, vaultHook).validate();
         pruneTransactionsIfEnabled();
+        bankService.pruneTransferNotices();
+        this.leaderboard = new Leaderboard(this, database, dbExecutor);
+        startTimers();
 
-        BankCommand bankCommand = new BankCommand(this, bankService, levelManager, bankGui);
+        BankCommand bankCommand = new BankCommand(this, bankService, levelManager, bankGui, leaderboard);
         PluginCommand command = getCommand("bank");
         if (command != null) {
             command.setExecutor(bankCommand);
@@ -210,6 +217,20 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
     }
 
+    private void startTimers() {
+        if (bankService == null) {
+            return;
+        }
+        leaderboard.start();
+        if (interestTimer != null) {
+            interestTimer.cancel();
+            interestTimer = null;
+        }
+        if (getConfig().getBoolean("interest.auto-pay", false)) {
+            interestTimer = getServer().getScheduler().runTaskTimer(this, bankService::payDueInterest, 20L * 60, 20L * 60);
+        }
+    }
+
     /** Null on SQLite. */
     public BalanceRefresher getBalanceRefresher() {
         return balanceRefresher;
@@ -257,7 +278,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
         if (getServer().getPluginManager().getPlugin("PlaceholderAPI") == null) {
             return;
         }
-        placeholderExpansion = new RoyalBankPlaceholderExpansion(this, bankService);
+        placeholderExpansion = new RoyalBankPlaceholderExpansion(this, bankService, leaderboard);
         placeholderExpansion.register();
         getLogger().info("PlaceholderAPI placeholders registered with identifier %royalbank_...%. ");
     }
@@ -291,6 +312,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
         new ConfigValidator(this, levelManager, vaultHook).validate();
         startBalanceRefresher();
+        startTimers();
         return new ReloadResult(broken, levelsLoaded);
     }
 

@@ -28,9 +28,10 @@ public final class EconGuardAuditSink implements AuditSink {
                 counterparty, counterpartyName, null, null);
     }
 
+    // never incoming: EconGuard would count a refund by staff as the player's own fast growth
     @Override
     public void recordAdmin(UUID uuid, String username, String action, double oldBalance, double newBalance, String staff) {
-        econGuard.record(uuid, username, SOURCE_BANK, action, Math.abs(newBalance - oldBalance), newBalance > oldBalance,
+        econGuard.record(uuid, username, SOURCE_BANK, action, Math.abs(newBalance - oldBalance), false,
                 newBalance, null, null, null, "by " + staff);
     }
 }
