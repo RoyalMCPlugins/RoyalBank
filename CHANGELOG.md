@@ -1,3 +1,28 @@
+## 2026.52.0 - 2026-12-24
+
+### Before you update
+- Back up `plugins/RoyalBank/` first. The previous version can still open the data if you go back.
+- Players are now told at their next join about transfers they got while offline. `settings.transfer.notify-offline: false` turns it off.
+- `shared-accounts.max-balance` is now applied.
+- `/bank admin reset` asks a player who runs it for `confirm`.
+- **If `storage.type` says MARIADB, read this.** The previous version treated that as SQLite. This version really connects to your MariaDB server. Set it to SQLITE to keep your current accounts. Any other unknown type stops the plugin.
+- A `config.yml` with a YAML error now stops the plugin at startup. The console names the line.
+- A bank upgrade whose cost has a mistake in `config.yml` can't be bought until you fix it. The log names the line.
+
+### Features
+- `/bank top` and rank placeholders. Off until `leaderboard.enabled: true`.
+- Amounts such as `all`, `half` and `25%`.
+- Interest options: automatic payout for online players, and a higher rate by permission. Off by default.
+- `/bank transfer toggle` for players and `/bank admin transactions` for staff.
+- A minimum playtime for the first-deposit bonus. Off by default.
+- New settings are added to your `config.yml` with their comments, after a backup.
+- Events and an async API for other plugins.
+
+### Fixes
+- Whole-number economies never gain or lose fractions.
+- Items can't be dragged into bank menus.
+- An account that can't be read says so instead of showing an empty one.
+
 ## 2026.50.1 - 2026-12-11
 
 ### Features
