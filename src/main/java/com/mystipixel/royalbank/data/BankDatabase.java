@@ -1,5 +1,6 @@
 package com.mystipixel.royalbank.data;
 
+import com.mystipixel.royalbank.security.AbuseMonitor;
 import com.mystipixel.royalbank.service.Leaderboard;
 import com.mystipixel.royalcommon.storage.Database;
 import com.mystipixel.royalcommon.storage.DatabaseSettings;
@@ -68,9 +69,19 @@ public final class BankDatabase {
 
     /**
      * What a rule decided after reading the locked rows: the rows to write (none when it turned the action
-     * down) and a result for the caller.
+     * down) and a result for the caller. payment: recorded together with a change that owes money to a purse,
+     * or null.
      */
-    public record Change<R>(List<BankAccount> accounts, List<Ledger> ledger, List<CoopContribution> contributions, R result) {
+    public record Change<R>(List<BankAccount> accounts, List<Ledger> ledger, List<CoopContribution> contributions, R result,
+                            Payment payment) {
+
+        public Change(List<BankAccount> accounts, List<Ledger> ledger, List<CoopContribution> contributions, R result) {
+            this(accounts, ledger, contributions, result, null);
+        }
+
+        public Change<R> withPayment(Payment owed) {
+            return new Change<>(accounts, ledger, contributions, result, owed);
+        }
 
         public static <R> Change<R> none(R result) {
             return new Change<>(List.of(), List.of(), List.of(), result);
@@ -107,6 +118,16 @@ public final class BankDatabase {
     @FunctionalInterface
     public interface CoopRule<R> {
         Change<R> decide(BankAccount current, List<CoopContribution> depositors, long nextSeq);
+    }
+
+    /**
+     * The answer of {@link #settlePayment} and {@link #cancelPayment}.
+     *
+     * @param open whether the payment was still recorded; false means it was settled before
+     * @param account the account as it is stored now
+     * @param change what the rule decided; null when the payment was not open or was cancelled
+     */
+    public record Settlement<R>(boolean open, BankAccount account, Change<R> change) {
     }
 
     private final JavaPlugin plugin;
@@ -311,6 +332,163 @@ public final class BankDatabase {
             }
             statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_preferences (uuid VARCHAR(36) PRIMARY KEY,"
                     + " accept_transfers INTEGER NOT NULL DEFAULT 1)");
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_payments (id VARCHAR(36) PRIMARY KEY,"
+                    + " server VARCHAR(64) NOT NULL, account VARCHAR(36) NOT NULL, player VARCHAR(36) NOT NULL,"
+                    + " player_name VARCHAR(32) NOT NULL, kind VARCHAR(16) NOT NULL, state VARCHAR(16) NOT NULL,"
+                    + " amount DOUBLE NOT NULL, purse_before DOUBLE NOT NULL, economy VARCHAR(64) NOT NULL,"
+                    + " created_at BIGINT NOT NULL)");
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_flags (uuid VARCHAR(36) PRIMARY KEY,"
+                    + " username VARCHAR(32) NOT NULL, reason VARCHAR(255) NOT NULL, created_at BIGINT NOT NULL)");
+        }
+    }
+
+    /** Records a payment before its purse is touched. */
+    public void openPayment(Payment payment) throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            insertPayment(connection, payment);
+        }
+    }
+
+    private static void insertPayment(Connection connection, Payment payment) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("INSERT INTO bank_payments (id, server, account, player,"
+                + " player_name, kind, state, amount, purse_before, economy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+            statement.setString(1, payment.id().toString());
+            statement.setString(2, payment.server());
+            statement.setString(3, payment.account().toString());
+            statement.setString(4, payment.player().toString());
+            statement.setString(5, payment.playerName());
+            statement.setString(6, payment.kind().name());
+            statement.setString(7, payment.state().name());
+            statement.setDouble(8, payment.amount());
+            statement.setDouble(9, payment.purseBefore());
+            statement.setString(10, payment.economy());
+            statement.setLong(11, payment.createdAt());
+            statement.executeUpdate();
+        }
+    }
+
+    /** Both sides are right, so the record goes. False when it was gone already. */
+    public boolean closePayment(UUID id) throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            return deletePayment(connection, id);
+        }
+    }
+
+    private static boolean deletePayment(Connection connection, UUID id) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM bank_payments WHERE id = ?")) {
+            statement.setString(1, id.toString());
+            return statement.executeUpdate() == 1;
+        }
+    }
+
+    public void markPaymentOwed(UUID id) throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            markPayment(connection, id, Payment.State.OWED);
+        }
+    }
+
+    private static boolean lockPayment(Tx tx, UUID id) throws SQLException {
+        try (PreparedStatement statement = tx.connection().prepareStatement(
+                "SELECT id FROM bank_payments WHERE id = ?" + tx.dialect().forUpdate())) {
+            statement.setString(1, id.toString());
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next();
+            }
+        }
+    }
+
+    private static void markPayment(Connection connection, UUID id, Payment.State state) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("UPDATE bank_payments SET state = ? WHERE id = ?")) {
+            statement.setString(1, state.name());
+            statement.setString(2, id.toString());
+            statement.executeUpdate();
+        }
+    }
+
+    /** Every payment that is not finished, oldest first; the ones running right now included. */
+    public List<Payment> openPayments() throws SQLException {
+        List<Payment> payments = new ArrayList<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("SELECT * FROM bank_payments ORDER BY created_at, id");
+             ResultSet row = statement.executeQuery()) {
+            while (row.next()) {
+                payments.add(new Payment(UUID.fromString(row.getString("id")), row.getString("server"),
+                        UUID.fromString(row.getString("account")), UUID.fromString(row.getString("player")),
+                        row.getString("player_name"), Payment.Kind.valueOf(row.getString("kind")),
+                        Payment.State.valueOf(row.getString("state")), row.getDouble("amount"),
+                        row.getDouble("purse_before"), row.getString("economy"), row.getLong("created_at")));
+            }
+        }
+        return payments;
+    }
+
+    /**
+     * Closes the payment and writes what the rule decides in one transaction, at most once: a payment that is no
+     * longer recorded changes nothing. When the rule turns it down the payment stays, marked for a refund.
+     */
+    public <R> Settlement<R> settlePayment(UUID id, NewAccount key, CoopRule<R> rule) throws SQLException {
+        return db.inTransaction(tx -> {
+            BankAccount current = lockOrCreate(tx, key);
+            if (!lockPayment(tx, id)) {
+                return new Settlement<>(false, current, null);
+            }
+            Change<R> change = apply(tx, decide(tx, key, current, rule));
+            if (!change.written()) {
+                markPayment(tx.connection(), id, Payment.State.REFUND);
+                return new Settlement<>(true, current, change);
+            }
+            deletePayment(tx.connection(), id);
+            return new Settlement<>(true, change.account(), change);
+        });
+    }
+
+    /**
+     * After a settlement whose outcome is not known: waits for it to end, then marks the payment for a refund if
+     * it is still recorded. Not open means the settlement was saved after all.
+     */
+    public <R> Settlement<R> cancelPayment(UUID id, NewAccount key) throws SQLException {
+        return db.inTransaction(tx -> {
+            BankAccount current = lockOrCreate(tx, key);
+            boolean open = lockPayment(tx, id);
+            if (open) {
+                markPayment(tx.connection(), id, Payment.State.REFUND);
+            }
+            return new Settlement<>(open, current, null);
+        });
+    }
+
+    /** Flags of the built-in anti-abuse check, oldest first. */
+    public List<AbuseMonitor.Flag> flags() throws SQLException {
+        List<AbuseMonitor.Flag> flags = new ArrayList<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT uuid, username, reason, created_at FROM bank_flags ORDER BY created_at");
+             ResultSet row = statement.executeQuery()) {
+            while (row.next()) {
+                flags.add(new AbuseMonitor.Flag(UUID.fromString(row.getString(1)), row.getString(2), row.getString(3), row.getLong(4)));
+            }
+        }
+        return flags;
+    }
+
+    /** Keeps the first flag of a player until staff clear it. */
+    public void addFlag(AbuseMonitor.Flag flag) throws SQLException {
+        String insert = (mysql() ? "INSERT IGNORE" : "INSERT OR IGNORE") + " INTO bank_flags (uuid, username, reason, created_at)"
+                + " VALUES (?, ?, ?, ?)";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(insert)) {
+            statement.setString(1, flag.uuid().toString());
+            statement.setString(2, flag.username());
+            statement.setString(3, flag.reason().length() > 255 ? flag.reason().substring(0, 255) : flag.reason());
+            statement.setLong(4, flag.timestamp());
+            statement.executeUpdate();
+        }
+    }
+
+    public void clearFlags() throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM bank_flags");
         }
     }
 
@@ -550,11 +728,14 @@ public final class BankDatabase {
     /** A shared account with its depositors, read inside the same locked transaction. */
     public <R> Optional<Change<R>> changeCoop(NewAccount key, CoopRule<R> rule) {
         return run(key.uuid().toString(), tx -> {
-            BankAccount current = lockOrCreate(tx, key);
-            List<CoopContribution> depositors = depositors(tx, key.uuid());
-            long nextSeq = depositors.stream().mapToLong(CoopContribution::seq).max().orElse(0L) + 1;
-            return apply(tx, rule.decide(current, depositors.stream().filter(d -> d.amount() > CONTRIBUTION_EPSILON).toList(), nextSeq));
+            return apply(tx, decide(tx, key, lockOrCreate(tx, key), rule));
         });
+    }
+
+    private <R> Change<R> decide(Tx tx, NewAccount key, BankAccount current, CoopRule<R> rule) throws SQLException {
+        List<CoopContribution> depositors = depositors(tx, key.uuid());
+        long nextSeq = depositors.stream().mapToLong(CoopContribution::seq).max().orElse(0L) + 1;
+        return rule.decide(current, depositors.stream().filter(d -> d.amount() > CONTRIBUTION_EPSILON).toList(), nextSeq);
     }
 
     private <R> Optional<Change<R>> run(String what, TxRunner.Work<Change<R>> work) {
@@ -670,7 +851,10 @@ public final class BankDatabase {
             }
         }
         applyContributionChanges(connection, tx.dialect(), change.contributions());
-        return new Change<>(List.copyOf(stored), change.ledger(), change.contributions(), change.result());
+        if (change.payment() != null) {
+            insertPayment(connection, change.payment());
+        }
+        return new Change<>(List.copyOf(stored), change.ledger(), change.contributions(), change.result(), change.payment());
     }
 
     private void applyContributionChanges(Connection connection, Dialect dialect, List<CoopContribution> changes) throws SQLException {

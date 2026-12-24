@@ -54,8 +54,10 @@ Admin commands:
 /bank admin setlevel <player> <level>
 /bank admin reset <player> [confirm]
 /bank admin transactions <player> [page] [type]
+/bank admin view <player>
 /bank admin backup
 /bank admin flags [clear]
+/bank admin payments [id] [bank|close]
 ```
 
 ## Permissions

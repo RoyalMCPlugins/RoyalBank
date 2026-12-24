@@ -17,6 +17,7 @@ import com.mystipixel.royalbank.config.RequirementType;
 import com.mystipixel.royalbank.data.BankAccount;
 import com.mystipixel.royalbank.data.BankDatabase;
 import com.mystipixel.royalbank.data.BankTransaction;
+import com.mystipixel.royalbank.data.Payment;
 import com.mystipixel.royalbank.data.CoopContribution;
 import com.mystipixel.royalbank.hooks.EcoHook;
 import com.mystipixel.royalbank.hooks.VaultHook;
@@ -28,7 +29,6 @@ import com.mystipixel.royalcommon.hooks.MayorsModifiers;
 import com.mystipixel.royalcommon.storage.BusyGuard;
 import com.mystipixel.royalcommon.storage.DbExecutor;
 import net.milkbowl.vault.economy.Economy;
-import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
@@ -63,8 +63,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -73,7 +75,7 @@ import java.util.regex.Pattern;
 /**
  * Every bank action runs its database transaction on the plugin's database thread and its Vault, cache, chat
  * and audit steps on the main thread. Actions return a future completed on the main thread. Money always
- * leaves its old home before it reaches the new one, and the first step is reversed when the second fails.
+ * leaves its old home before it reaches the new one; {@link PursePayments} finishes or reverses what is half done.
  */
 public final class BankService implements Listener, RoyalBankAPI {
     private static final long DEFAULT_INTEREST_COOLDOWN_HOURS = 31L;
@@ -109,6 +111,7 @@ public final class BankService implements Listener, RoyalBankAPI {
     // one action at a time per player (the purse for shared accounts)
     private final BusyGuard<UUID> busy = new BusyGuard<>();
     private final Map<UUID, Preloaded> preloaded = new ConcurrentHashMap<>();
+    private final PursePayments payments;
     private final Map<UUID, Long> autoPayRetryAt = new ConcurrentHashMap<>();
     private volatile boolean closed;
 
@@ -126,6 +129,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         this.mayors = new MayorsModifiers(plugin.getLogger());
         this.abuseMonitor = new AbuseMonitor(plugin, messages);
         this.auditSink = new LocalAuditSink(abuseMonitor);
+        this.payments = new PursePayments(database, vaultHook, this::onDb, plugin.getLogger(), this::money, messages::sendResult);
     }
 
     public AccountCache accountCache() {
@@ -316,6 +320,20 @@ public final class BankService implements Listener, RoyalBankAPI {
                         : OperationResult.success(accepts ? "transfer.accepting" : "transfer.declining")));
     }
 
+    /** Keeps the built-in anti-abuse flags in the database and reads the ones from before the restart. */
+    public CompletableFuture<Void> keepFlags() {
+        abuseMonitor.storeFlags(
+                flag -> db.submit("store anti-abuse flag of " + flag.uuid(), () -> {
+                    database.addFlag(flag);
+                    return null;
+                }),
+                () -> db.submit("clear anti-abuse flags", () -> {
+                    database.clearFlags();
+                    return null;
+                }));
+        return onDb("read anti-abuse flags", database::flags).thenAccept(abuseMonitor::restoreFlags);
+    }
+
     /** Deletes notices of players who have not joined for 90 days. */
     public void pruneTransferNotices() {
         long cutoff = Instant.now().getEpochSecond() - TimeUnit.DAYS.toSeconds(90);
@@ -332,6 +350,11 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     private void notifyPendingFlags(Player player) {
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (player.isOnline() && player.hasPermission("royalbank.admin") && payments.waitingForStaff() > 0) {
+                messages.send(player, "admin.payments.waiting", "count", String.valueOf(payments.waitingForStaff()));
+            }
+        });
         if (!plugin.getConfig().getBoolean("anti-abuse.notify-staff", true)) {
             return;
         }
@@ -447,19 +470,6 @@ public final class BankService implements Listener, RoyalBankAPI {
         }
     }
 
-    private boolean compensateDeposit(Economy eco, Player player, double amount, String operation) {
-        if (amount <= 0.0) {
-            return true;
-        }
-        EconomyResponse response = eco.depositPlayer(player, amount);
-        if (!response.transactionSuccess()) {
-            plugin.getLogger().severe("RoyalBank: FAILED to refund " + money(amount) + " to " + player.getName()
-                    + " (" + player.getUniqueId() + ") after a failed " + operation + " save. MANUAL RECONCILIATION NEEDED. Vault: " + response.errorMessage);
-            return false;
-        }
-        return true;
-    }
-
     // money taken from the bank that could not reach the purse goes back, and so does the interest minimum it lowered
     private BankDatabase.Change<Boolean> returnToBank(BankAccount current, double amount, double minBefore, long claimBefore,
                                                       String type, String note) {
@@ -471,10 +481,67 @@ public final class BankService implements Listener, RoyalBankAPI {
         return BankDatabase.Change.write(restored, List.of(ledger(current, type, amount, newBalance, note)), Boolean.TRUE);
     }
 
-    private void logLostPayout(Player player, double amount, String operation) {
-        plugin.getLogger().severe("RoyalBank: FAILED to put back " + money(amount) + " for " + player.getName()
-                + " (" + player.getUniqueId() + ") after the purse payment of a " + operation
-                + " failed. MANUAL RECONCILIATION NEEDED.");
+    /** Another attempt at payments the database did not answer. */
+    public void retryPayments() {
+        if (payments.hasRetries()) {
+            payments.retry();
+        }
+    }
+
+    /** Settles what this server did not finish before it stopped; see {@link PursePayments#checkLeftBehind}. */
+    public CompletableFuture<Integer> checkUnfinishedPayments(String serverId, Executor later) {
+        return payments.checkLeftBehind(serverId, later, payment -> putIntoBank(payment, messages.get("notes.recovered")));
+    }
+
+    public CompletableFuture<List<Payment>> unfinishedPayments() {
+        return payments.unfinished();
+    }
+
+    public int paymentsWaitingForStaff() {
+        return payments.waitingForStaff();
+    }
+
+    public Optional<Double> purseOf(Payment payment) {
+        return payments.purse(payment);
+    }
+
+    /** Staff's decision on an unfinished payment: the money goes into the bank, or nothing is missing. */
+    public CompletableFuture<OperationResult> finishPayment(Payment payment, boolean intoBank, String staff) {
+        CompletableFuture<Boolean> finished = intoBank
+                ? putIntoBank(payment, messages.get("notes.admin-by", "note", messages.get("notes.recovered"), "staff", staff))
+                : payments.closeByStaff(payment);
+        return finished.handle((done, failure) -> {
+            if (failure != null) {
+                return OperationResult.fail("admin.payments.not-saved");
+            }
+            if (!done) {
+                return OperationResult.fail("admin.payments.gone");
+            }
+            plugin.getLogger().info(staff + (intoBank ? " put into the bank: " : " closed: ") + payments.describe(payment));
+            return OperationResult.success(intoBank ? "admin.payments.returned" : "admin.payments.closed",
+                    "amount", money(payment.amount()), "player", payment.playerName());
+        });
+    }
+
+    // above the level's limit if need be: this money was the player's before. False when the payment is gone.
+    private CompletableFuture<Boolean> putIntoBank(Payment payment, String note) {
+        BankDatabase.NewAccount key = new BankDatabase.NewAccount(payment.account(), payment.playerName(),
+                levelManager.getStartingLevel(), false);
+        boolean shared = payment.kind().shared();
+        return onDb("put into the bank: " + payments.describe(payment), () -> database.<Boolean>settlePayment(payment.id(), key,
+                (current, depositors, nextSeq) -> {
+                    double newBalance = round(current.balance() + payment.amount());
+                    List<CoopContribution> contributions = !shared || payment.amount() <= 0.0 ? List.of() : List.of(new CoopContribution(
+                            payment.account(), payment.player(), payment.playerName(), payment.amount(), nextSeq));
+                    return new BankDatabase.Change<>(List.of(current.withBalance(newBalance)),
+                            List.of(ledger(current, shared ? "COOP_RECOVERED" : "RECOVERED", payment.amount(), newBalance, note)),
+                            contributions, Boolean.TRUE);
+                })).thenApply(settlement -> {
+            if (settlement.open() && !shared) {
+                cacheIfOnline(settlement.account());
+            }
+            return settlement.open();
+        });
     }
 
     public CompletableFuture<OperationResult> deposit(Player player, double amount) {
@@ -509,17 +576,14 @@ public final class BankService implements Listener, RoyalBankAPI {
             return done(OperationResult.fail("deposit.not-enough-money"));
         }
 
-        EconomyResponse response = eco.withdrawPlayer(player, charge);
-        if (!response.transactionSuccess()) {
-            return done(OperationResult.fail("deposit.failed", "reason", String.valueOf(response.errorMessage)));
-        }
-
         // an account below the playtime keeps its bonus for a later deposit
         double bonusHours = plugin.getConfig().getDouble("settings.first-deposit-bonus.min-playtime-hours", 0.0);
         boolean bonusAllowed = plugin.getConfig().getBoolean("settings.first-deposit-bonus.enabled", true)
                 && (bonusHours <= 0.0 || playtimeHours(player) >= bonusHours);
         BankDatabase.NewAccount key = personal(player);
-        return this.<Outcome>save(false, "deposit for " + key.username(), () -> database.change(key, current -> {
+        PursePayments.Charge payment = new PursePayments.Charge(
+                payments.payment(Payment.Kind.DEPOSIT, key.uuid(), player, charge, eco), eco, player, "deposit", false);
+        BankDatabase.CoopRule<Outcome> rule = (current, depositors, nextSeq) -> {
             BankLevel currentLevel = getEffectiveLevel(current.level());
             double principal = round(current.balance() + charge);
             if (principal > currentLevel.maxBalance()) {
@@ -540,16 +604,13 @@ public final class BankService implements Listener, RoyalBankAPI {
                     ? OperationResult.success("deposit.success-bonus", "amount", money(charge), "bonus", money(paidBonus))
                     : OperationResult.success("deposit.success", "amount", money(charge));
             return BankDatabase.Change.write(updated, rows, new Outcome(result, current.balance(), principal, paidBonus));
-        })).thenApply(saved -> {
-            if (saved.isEmpty() || !saved.get().written()) {
-                boolean refunded = compensateDeposit(eco, player, charge, "deposit");
-                if (!refunded) {
-                    return OperationResult.fail("deposit.needs-staff");
-                }
-                return saved.isEmpty() ? OperationResult.fail("deposit.refunded") : saved.get().result().result();
+        };
+        return pay(payment, "deposit.failed", key, rule, saved -> {
+            if (!saved.saved()) {
+                return done(notCharged(saved, "deposit.needs-staff", "deposit.refunded"));
             }
-            Outcome outcome = saved.get().result();
-            cacheIfOnline(saved.get().account());
+            Outcome outcome = saved.result();
+            cacheIfOnline(saved.account());
             // principal and bonus as separate audit events, so each balance-after stays consistent.
             // The principal is the player's own purse money, not new wealth, so it is not incoming.
             report(player.getUniqueId(), player.getName(), "deposited", charge, outcome.before(), outcome.after(), false, null, null);
@@ -557,12 +618,27 @@ public final class BankService implements Listener, RoyalBankAPI {
                     outcome.before(), outcome.after(), null);
             if (outcome.extra() > 0.0) {
                 announce(BankTransactionEvent.Kind.FIRST_DEPOSIT_BONUS, player.getUniqueId(), player.getUniqueId(),
-                        outcome.extra(), outcome.after(), saved.get().account().balance(), null);
+                        outcome.extra(), outcome.after(), round(outcome.after() + outcome.extra()), null);
                 report(player.getUniqueId(), player.getName(), "bonus", outcome.extra(), outcome.after(),
-                        saved.get().account().balance(), true, null, null);
+                        round(outcome.after() + outcome.extra()), true, null, null);
             }
-            return outcome.result();
+            return done(outcome.result());
         });
+    }
+
+    // takes the charge from the purse and settles it with the account; failedKey: the purse refused, with {reason}
+    private CompletableFuture<OperationResult> pay(PursePayments.Charge charge, String failedKey, BankDatabase.NewAccount key,
+                                                   BankDatabase.CoopRule<Outcome> rule,
+                                                   Function<PursePayments.Settled<Outcome>, CompletableFuture<OperationResult>> then) {
+        return payments.take(charge, reason -> new OperationResult(false, failedKey, MessageManager.pairs("reason", reason)))
+                .thenCompose(problem -> problem.isPresent() ? done(problem.get()) : payments.settle(charge, key, rule, then));
+    }
+
+    private static OperationResult notCharged(PursePayments.Settled<Outcome> settled, String needsStaffKey, String refundedKey) {
+        if (!settled.refunded()) {
+            return new OperationResult(false, needsStaffKey, Map.of());
+        }
+        return settled.result() == null ? new OperationResult(false, refundedKey, Map.of()) : settled.result().result();
     }
 
     public CompletableFuture<OperationResult> withdraw(Player player, double amount) {
@@ -577,43 +653,50 @@ public final class BankService implements Listener, RoyalBankAPI {
         }
 
         BankDatabase.NewAccount key = personal(player);
+        Economy eco = vaultHook.getEconomy();
+        Payment payment = payments.payment(Payment.Kind.WITHDRAW, key.uuid(), player, withdrawn, eco);
+        AtomicReference<Taken> decided = new AtomicReference<>();
         return this.<Taken>save(false, "withdrawal for " + key.username(), () -> database.change(key, current -> {
             if (current.balance() < withdrawn) {
                 return BankDatabase.Change.none(Taken.rejected("withdraw.not-enough-money"));
             }
             double newBalance = round(current.balance() - withdrawn);
+            Taken taken = new Taken(OperationResult.success("withdraw.success", "amount", money(withdrawn)), current.balance(), newBalance,
+                    current.minBalanceSinceClaim(), current.lastInterestClaim());
+            decided.set(taken);
             return BankDatabase.Change.write(current.withBalance(newBalance),
-                    List.of(ledger(current, "WITHDRAW", withdrawn, newBalance, messages.get("notes.withdraw"))),
-                    new Taken(OperationResult.success("withdraw.success", "amount", money(withdrawn)), current.balance(), newBalance,
-                            current.minBalanceSinceClaim(), current.lastInterestClaim()));
+                    List.of(ledger(current, "WITHDRAW", withdrawn, newBalance, messages.get("notes.withdraw"))), taken)
+                    .withPayment(payment);
         })).thenCompose(saved -> {
             if (saved.isEmpty()) {
-                return done(OperationResult.fail("withdraw.reverted"));
+                OperationResult reverted = OperationResult.fail("withdraw.reverted");
+                // nothing decided means nothing written; otherwise it may have been saved without an answer
+                return decided.get() == null ? done(reverted) : returnWithdrawal(payment, key, decided.get(), reverted);
             }
             if (!saved.get().written()) {
                 return done(saved.get().result().result());
             }
             Taken taken = saved.get().result();
             cacheIfOnline(saved.get().account());
-            EconomyResponse response = vaultHook.getEconomy().depositPlayer(player, withdrawn);
-            if (response.transactionSuccess()) {
-                report(player.getUniqueId(), player.getName(), "withdrew", withdrawn, taken.before(), taken.after(), false, null, null);
-                announce(BankTransactionEvent.Kind.WITHDRAW, player.getUniqueId(), player.getUniqueId(), withdrawn,
-                        taken.before(), taken.after(), null);
-                return done(taken.result());
+            PursePayments.Payout payout = payments.pay(payment, eco, player);
+            if (payout.paid().isEmpty()) {
+                return done(OperationResult.fail("withdraw.needs-staff"));
             }
-            OperationResult failed = OperationResult.fail("withdraw.failed", "reason", String.valueOf(response.errorMessage));
-            return this.<Boolean>save(false, "put back withdrawal for " + key.username(), () -> database.change(key, current ->
-                    returnToBank(current, withdrawn, taken.minBefore(), taken.claimBefore(), "WITHDRAW_REVERTED",
-                            messages.get("notes.withdraw-reverted")))).thenApply(back -> {
-                if (back.isPresent() && back.get().written()) {
-                    cacheIfOnline(back.get().account());
-                    return failed;
-                }
-                logLostPayout(player, withdrawn, "withdrawal");
-                return OperationResult.fail("withdraw.needs-staff");
-            });
+            if (!payout.paid().get()) {
+                return returnWithdrawal(payment, key, taken, OperationResult.fail("withdraw.failed", "reason", payout.error()));
+            }
+            report(player.getUniqueId(), player.getName(), "withdrew", withdrawn, taken.before(), taken.after(), false, null, null);
+            announce(BankTransactionEvent.Kind.WITHDRAW, player.getUniqueId(), player.getUniqueId(), withdrawn,
+                    taken.before(), taken.after(), null);
+            return done(taken.result());
         });
+    }
+
+    private CompletableFuture<OperationResult> returnWithdrawal(Payment payment, BankDatabase.NewAccount key, Taken taken,
+                                                                OperationResult answer) {
+        return payments.takeBack(payment, key, (current, depositors, nextSeq) -> returnToBank(current, payment.amount(),
+                        taken.minBefore(), taken.claimBefore(), "WITHDRAW_REVERTED", messages.get("notes.withdraw-reverted")),
+                false, this::cacheIfOnline, answer, OperationResult.fail("withdraw.needs-staff"));
     }
 
     /** Bank to bank, no Vault. Rejected outright if the full amount won't fit under the recipient's cap. */
@@ -923,14 +1006,12 @@ public final class BankService implements Listener, RoyalBankAPI {
         if (!eco.has(purse, charge)) {
             return done(OperationResult.fail("account.deposit.not-enough-money"));
         }
-        EconomyResponse response = eco.withdrawPlayer(purse, charge);
-        if (!response.transactionSuccess()) {
-            return done(OperationResult.fail("deposit.failed", "reason", String.valueOf(response.errorMessage)));
-        }
         UUID purseId = purse.getUniqueId();
         String purseName = purse.getName();
         BankDatabase.NewAccount key = shared(accountId, label);
-        return this.<Outcome>save(blocking, "shared account deposit " + accountId, () -> database.changeCoop(key, (current, depositors, nextSeq) -> {
+        PursePayments.Charge payment = new PursePayments.Charge(payments.payment(Payment.Kind.SHARED_DEPOSIT, accountId, purse,
+                charge, eco), eco, purse, "account deposit", blocking);
+        BankDatabase.CoopRule<Outcome> rule = (current, depositors, nextSeq) -> {
             double newBalance = round(current.balance() + charge);
             if (newBalance > sharedCap(getEffectiveLevel(current.level()))) {
                 return BankDatabase.Change.none(Outcome.rejected("account.deposit.bank-full"));
@@ -941,15 +1022,15 @@ public final class BankService implements Listener, RoyalBankAPI {
                             messages.get("notes.account-deposit", "player", purseName))),
                     List.of(contribution),
                     new Outcome(OperationResult.silent(), current.balance(), newBalance, 0.0));
-        })).thenApply(saved -> {
-            if (saved.isEmpty() || !saved.get().written()) {
-                compensateDeposit(eco, purse, charge, "account deposit");
-                return saved.isEmpty() ? OperationResult.fail("account.deposit.refunded") : saved.get().result().result();
+        };
+        return pay(payment, "deposit.failed", key, rule, saved -> {
+            if (!saved.saved()) {
+                return done(notCharged(saved, "deposit.needs-staff", "account.deposit.refunded"));
             }
-            Outcome outcome = saved.get().result();
+            Outcome outcome = saved.result();
             report(purseId, purseName, "coop-deposited", charge, outcome.before(), outcome.after(), false, null, null);
             announce(BankTransactionEvent.Kind.SHARED_DEPOSIT, accountId, purseId, charge, outcome.before(), outcome.after(), null);
-            return outcome.result();
+            return done(outcome.result());
         });
     }
 
@@ -970,47 +1051,54 @@ public final class BankService implements Listener, RoyalBankAPI {
         UUID purseId = purse.getUniqueId();
         String purseName = purse.getName();
         BankDatabase.NewAccount key = shared(accountId, label);
+        Economy eco = vaultHook.getEconomy();
+        Payment payment = payments.payment(Payment.Kind.SHARED_WITHDRAW, accountId, purse, taken, eco);
+        AtomicReference<CoopWithdrawal> decided = new AtomicReference<>();
         return this.<CoopWithdrawal>save(blocking, "shared account withdrawal " + accountId, () -> database.changeCoop(key, (current, depositors, nextSeq) -> {
             if (current.balance() < taken) {
                 return BankDatabase.Change.none(CoopWithdrawal.rejected("account.withdraw.not-enough-money"));
             }
             double newBalance = round(current.balance() - taken);
             List<CoopContributions.Share> shares = CoopContributions.shares(depositors, purseId, taken);
+            CoopWithdrawal withdrawal = new CoopWithdrawal(OperationResult.silent(), current.balance(), shares,
+                    current.minBalanceSinceClaim(), current.lastInterestClaim());
+            decided.set(withdrawal);
             return new BankDatabase.Change<>(List.of(current.withBalance(newBalance)),
                     List.of(ledger(current, "COOP_WITHDRAW", taken, newBalance,
                             messages.get("notes.account-withdraw", "player", purseName))),
-                    CoopContributions.withdrawalChanges(accountId, shares),
-                    new CoopWithdrawal(OperationResult.silent(), current.balance(), shares,
-                            current.minBalanceSinceClaim(), current.lastInterestClaim()));
+                    CoopContributions.withdrawalChanges(accountId, shares), withdrawal, payment);
         })).thenCompose(saved -> {
             if (saved.isEmpty()) {
-                return done(OperationResult.fail("withdraw.reverted"));
+                OperationResult reverted = OperationResult.fail("withdraw.reverted");
+                return decided.get() == null ? done(reverted) : returnSharedWithdrawal(payment, key, decided.get(), reverted, blocking);
             }
             if (!saved.get().written()) {
                 return done(saved.get().result().result());
             }
             CoopWithdrawal withdrawal = saved.get().result();
-            EconomyResponse response = vaultHook.getEconomy().depositPlayer(purse, taken);
-            if (response.transactionSuccess()) {
-                reportCoopWithdrawal(purse, withdrawal.shares(), withdrawal.before());
-                announce(BankTransactionEvent.Kind.SHARED_WITHDRAW, accountId, purseId, taken, withdrawal.before(),
-                        round(withdrawal.before() - taken), null);
-                return done(withdrawal.result());
+            PursePayments.Payout payout = payments.pay(payment, eco, purse);
+            if (payout.paid().isEmpty()) {
+                return done(OperationResult.fail("withdraw.needs-staff"));
             }
-            OperationResult failed = OperationResult.fail("withdraw.failed", "reason", String.valueOf(response.errorMessage));
-            return this.<Boolean>save(blocking, "put back shared account withdrawal " + accountId, () -> database.changeCoop(key, (current, depositors, nextSeq) -> {
-                BankDatabase.Change<Boolean> back = returnToBank(current, taken, withdrawal.minBefore(), withdrawal.claimBefore(),
-                        "COOP_WITHDRAW_REVERTED", messages.get("notes.account-withdraw-reverted", "player", purseName));
-                return new BankDatabase.Change<>(back.accounts(), back.ledger(),
-                        CoopContributions.returnedChanges(accountId, withdrawal.shares()), Boolean.TRUE);
-            })).thenApply(back -> {
-                if (back.isPresent() && back.get().written()) {
-                    return failed;
-                }
-                logLostPayout(purse, taken, "shared account withdrawal");
-                return OperationResult.fail("withdraw.needs-staff");
-            });
+            if (!payout.paid().get()) {
+                return returnSharedWithdrawal(payment, key, withdrawal,
+                        OperationResult.fail("withdraw.failed", "reason", payout.error()), blocking);
+            }
+            reportCoopWithdrawal(purse, withdrawal.shares(), withdrawal.before());
+            announce(BankTransactionEvent.Kind.SHARED_WITHDRAW, accountId, purseId, taken, withdrawal.before(),
+                    round(withdrawal.before() - taken), null);
+            return done(withdrawal.result());
         });
+    }
+
+    private CompletableFuture<OperationResult> returnSharedWithdrawal(Payment payment, BankDatabase.NewAccount key,
+                                                                      CoopWithdrawal withdrawal, OperationResult answer, boolean blocking) {
+        return payments.takeBack(payment, key, (current, depositors, nextSeq) -> {
+            BankDatabase.Change<Boolean> back = returnToBank(current, payment.amount(), withdrawal.minBefore(), withdrawal.claimBefore(),
+                    "COOP_WITHDRAW_REVERTED", messages.get("notes.account-withdraw-reverted", "player", payment.playerName()));
+            return new BankDatabase.Change<>(back.accounts(), back.ledger(),
+                    CoopContributions.returnedChanges(payment.account(), withdrawal.shares()), Boolean.TRUE);
+        }, blocking, account -> { }, answer, OperationResult.fail("withdraw.needs-staff"));
     }
 
     // Money a member paid in and takes back is an internal move. Money another member paid in is
@@ -1079,14 +1167,15 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     // takes back a saved upgrade whose items were gone by the time they were to be removed
-    private BankDatabase.Change<Boolean> undoLevelUp(BankAccount current, int paidFrom, BankLevel next, String type) {
+    private BankDatabase.Change<Boolean> undoLevelUp(BankAccount current, int paidFrom, BankLevel next, String type,
+                                                     Payment refund) {
         if (current.level() != next.level()) {
             return BankDatabase.Change.none(Boolean.FALSE);
         }
         return BankDatabase.Change.write(current.withLevel(paidFrom),
                 List.of(ledger(current, type, next.upgradeMoneyCost(), current.balance(),
                         messages.get("notes.upgrade-reverted", "level_name", next.name()))),
-                Boolean.TRUE);
+                Boolean.TRUE).withPayment(refund);
     }
 
     private boolean stillHasItems(Player player, List<ItemRequirement> requirements) {
@@ -1116,41 +1205,36 @@ public final class BankService implements Listener, RoyalBankAPI {
         if (!missing.isEmpty()) {
             return done(OperationResult.fail("upgrade.missing-items", "items", joinItems(missing)));
         }
-        EconomyResponse response = chargeUpgrade(eco, purse, next.upgradeMoneyCost());
-        if (!response.transactionSuccess()) {
-            return done(OperationResult.fail("upgrade.failed", "reason", String.valueOf(response.errorMessage)));
-        }
         BankDatabase.NewAccount key = shared(accountId, label);
-        return this.<Outcome>save(blocking, "shared account upgrade " + accountId, () -> database.change(key, current ->
-                levelUp(current, account.level(), next, "COOP_UPGRADE", "account.upgrade.max-level", OperationResult.silent())))
-                .thenCompose(saved -> {
-                    if (saved.isEmpty() || !saved.get().written()) {
-                        compensateDeposit(eco, purse, next.upgradeMoneyCost(), "account upgrade");
-                        return done(saved.isEmpty() ? OperationResult.fail("upgrade.refunded") : saved.get().result().result());
+        PursePayments.Charge payment = new PursePayments.Charge(payments.payment(Payment.Kind.SHARED_UPGRADE, accountId, purse,
+                next.upgradeMoneyCost(), eco), eco, purse, "account upgrade", blocking);
+        return pay(payment, "upgrade.failed", key, (current, depositors, nextSeq) ->
+                levelUp(current, account.level(), next, "COOP_UPGRADE", "account.upgrade.max-level", OperationResult.silent()), saved -> {
+                    if (!saved.saved()) {
+                        return done(notCharged(saved, "upgrade.needs-staff", "upgrade.refunded"));
                     }
                     if (stillHasItems(purse, next.itemRequirements())) {
                         removeItems(purse, next.itemRequirements());
                         call(() -> new BankUpgradeEvent(purse, accountId, next.level(), next.upgradeMoneyCost()));
                         return done(OperationResult.silent());
                     }
+                    PursePayments.Charge refund = refundOf(payment);
                     return this.<Boolean>save(blocking, "undo shared account upgrade " + accountId, () -> database.change(key, current ->
-                            undoLevelUp(current, account.level(), next, "COOP_UPGRADE_REVERTED"))).thenApply(undone -> {
+                            undoLevelUp(current, account.level(), next, "COOP_UPGRADE_REVERTED", refund.payment()))).thenApply(undone -> {
                         if (undone.isEmpty() || !undone.get().written()) {
                             logKeptUpgrade(purse, accountId);
                             return OperationResult.silent();
                         }
-                        compensateDeposit(eco, purse, next.upgradeMoneyCost(), "account upgrade");
+                        if (!payments.refund(refund)) {
+                            return OperationResult.fail("upgrade.needs-staff");
+                        }
                         return OperationResult.fail("upgrade.missing-items", "items", joinItems(getMissingItems(purse, next.itemRequirements())));
                     });
                 });
     }
 
-    // an item-only upgrade (money: 0) never reaches Vault: some economies reject a zero amount
-    private static EconomyResponse chargeUpgrade(Economy eco, Player player, double cost) {
-        if (cost <= 0.0) {
-            return new EconomyResponse(0.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null);
-        }
-        return eco.withdrawPlayer(player, cost);
+    private static PursePayments.Charge refundOf(PursePayments.Charge charge) {
+        return new PursePayments.Charge(charge.payment().refund(), charge.economy(), charge.player(), charge.operation(), charge.blocking());
     }
 
     private void logKeptUpgrade(Player player, UUID accountId) {
@@ -1208,40 +1292,34 @@ public final class BankService implements Listener, RoyalBankAPI {
             return done(OperationResult.fail("upgrade.missing-items", "items", joinItems(missingItems)));
         }
 
-        EconomyResponse response = chargeUpgrade(eco, player, nextLevel.upgradeMoneyCost());
-        if (!response.transactionSuccess()) {
-            return done(OperationResult.fail("upgrade.failed", "reason", String.valueOf(response.errorMessage)));
-        }
-
         BankDatabase.NewAccount key = personal(player);
-        return this.<Outcome>save(false, "upgrade for " + key.username(), () -> database.change(key, current ->
+        PursePayments.Charge payment = new PursePayments.Charge(payments.payment(Payment.Kind.UPGRADE, key.uuid(), player,
+                nextLevel.upgradeMoneyCost(), eco), eco, player, "upgrade", false);
+        return pay(payment, "upgrade.failed", key, (current, depositors, nextSeq) ->
                 levelUp(current, account.level(), nextLevel, "UPGRADE", "upgrade.max-level",
-                        OperationResult.success("upgrade.success", "level_name", nextLevel.name())))).thenCompose(saved -> {
-            if (saved.isEmpty() || !saved.get().written()) {
+                        OperationResult.success("upgrade.success", "level_name", nextLevel.name())), saved -> {
+            if (!saved.saved()) {
                 // items have not been removed yet, so refunding the money is enough
-                boolean refunded = compensateDeposit(eco, player, nextLevel.upgradeMoneyCost(), "upgrade");
-                if (!refunded) {
-                    return done(OperationResult.fail("upgrade.needs-staff"));
-                }
-                return done(saved.isEmpty() ? OperationResult.fail("upgrade.refunded") : saved.get().result().result());
+                return done(notCharged(saved, "upgrade.needs-staff", "upgrade.refunded"));
             }
 
             // the items were checked before the save, a tick or two ago; check again before taking them
             if (stillHasItems(player, nextLevel.itemRequirements())) {
                 removeItems(player, nextLevel.itemRequirements());
-                cacheIfOnline(saved.get().account());
+                cacheIfOnline(saved.account());
                 call(() -> new BankUpgradeEvent(player, player.getUniqueId(), nextLevel.level(), nextLevel.upgradeMoneyCost()));
-                return done(saved.get().result().result());
+                return done(saved.result().result());
             }
+            PursePayments.Charge refund = refundOf(payment);
             return this.<Boolean>save(false, "undo upgrade for " + key.username(), () -> database.change(key, current ->
-                    undoLevelUp(current, account.level(), nextLevel, "UPGRADE_REVERTED"))).thenApply(undone -> {
+                    undoLevelUp(current, account.level(), nextLevel, "UPGRADE_REVERTED", refund.payment()))).thenApply(undone -> {
                 if (undone.isEmpty() || !undone.get().written()) {
                     logKeptUpgrade(player, player.getUniqueId());
-                    cacheIfOnline(saved.get().account());
-                    return saved.get().result().result();
+                    cacheIfOnline(saved.account());
+                    return saved.result().result();
                 }
                 cacheIfOnline(undone.get().account());
-                if (!compensateDeposit(eco, player, nextLevel.upgradeMoneyCost(), "upgrade")) {
+                if (!payments.refund(refund)) {
                     return OperationResult.fail("upgrade.needs-staff");
                 }
                 return OperationResult.fail("upgrade.missing-items", "items", joinItems(getMissingItems(player, nextLevel.itemRequirements())));
@@ -1345,10 +1423,19 @@ public final class BankService implements Listener, RoyalBankAPI {
         double rateMultiplier = baseMultiplier * eventMultiplier;
         int decimals = payToBank ? Amounts.decimals(plugin) : purseDecimals();
         BankDatabase.NewAccount key = personal(player);
-        return this.<InterestClaim>save(false, "interest claim for " + key.username(),
-                () -> database.change(key, current -> interestRule(current, now, manual, payToBank, rateMultiplier, decimals))).thenCompose(saved -> {
+        Economy eco = payToBank ? null : vaultHook.getEconomy();
+        // the amount is only known inside the rule
+        Payment draft = payToBank ? null : payments.payment(Payment.Kind.INTEREST, key.uuid(), player, 0.0, eco);
+        AtomicReference<InterestClaim> decided = new AtomicReference<>();
+        return this.<InterestClaim>save(false, "interest claim for " + key.username(), () -> database.change(key, current -> {
+            BankDatabase.Change<InterestClaim> change = interestRule(current, now, manual, payToBank, rateMultiplier, decimals);
+            decided.set(change.result());
+            return change.result().payout() > 0.0 ? change.withPayment(draft.withAmount(change.result().payout())) : change;
+        })).thenCompose(saved -> {
             if (saved.isEmpty()) {
-                return done(OperationResult.fail("interest.not-saved"));
+                OperationResult notSaved = OperationResult.fail("interest.not-saved");
+                return decided.get() == null || decided.get().payout() <= 0.0 ? done(notSaved)
+                        : putBackClaim(draft.withAmount(decided.get().payout()), key, decided.get(), now, notSaved);
             }
             if (!saved.get().written()) {
                 return done(saved.get().result().result());
@@ -1356,10 +1443,13 @@ public final class BankService implements Listener, RoyalBankAPI {
             cacheIfOnline(saved.get().account());
             InterestClaim claim = saved.get().result();
             if (claim.payout() > 0.0) {
-                EconomyResponse response = vaultHook.getEconomy().depositPlayer(player, claim.payout());
-                if (!response.transactionSuccess()) {
-                    return putBackClaim(player, key, claim, now,
-                            OperationResult.fail("interest.failed", "reason", String.valueOf(response.errorMessage)));
+                Payment payment = saved.get().payment();
+                PursePayments.Payout payout = payments.pay(payment, eco, player);
+                if (payout.paid().isEmpty()) {
+                    return done(OperationResult.fail("interest.needs-staff"));
+                }
+                if (!payout.paid().get()) {
+                    return putBackClaim(payment, key, claim, now, OperationResult.fail("interest.failed", "reason", payout.error()));
                 }
             }
             if (claim.paid() > 0.0) {
@@ -1404,19 +1494,10 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     // the purse payment failed, so the claim never happened: the next claim may pay this period again
-    private CompletableFuture<OperationResult> putBackClaim(Player player, BankDatabase.NewAccount key, InterestClaim claim,
-                                                            long claimedAt, OperationResult failed) {
-        return this.<Boolean>save(false, "put back interest claim for " + key.username(),
-                () -> database.change(key, current -> restoreClaim(current, claim, claimedAt))).thenApply(back -> {
-            if (back.isPresent() && back.get().written()) {
-                cacheIfOnline(back.get().account());
-                return failed;
-            }
-            plugin.getLogger().severe("RoyalBank: the interest of " + money(claim.payout()) + " for " + player.getName()
-                    + " (" + player.getUniqueId() + ") was recorded but not paid, and the claim could not be put back."
-                    + " MANUAL RECONCILIATION NEEDED.");
-            return OperationResult.fail("interest.needs-staff");
-        });
+    private CompletableFuture<OperationResult> putBackClaim(Payment payment, BankDatabase.NewAccount key, InterestClaim claim,
+                                                            long claimedAt, OperationResult answer) {
+        return payments.takeBack(payment, key, (current, depositors, nextSeq) -> restoreClaim(current, claim, claimedAt), false,
+                this::cacheIfOnline, answer, OperationResult.fail("interest.needs-staff"));
     }
 
     public BankLevel getEffectiveLevel(int level) {
@@ -1474,6 +1555,12 @@ public final class BankService implements Listener, RoyalBankAPI {
     public CompletableFuture<BankAccount> adminAccount(OfflinePlayer player) {
         BankDatabase.NewAccount key = personal(player);
         return onDb("admin read of " + key.username(), () -> database.getOrCreateAccount(key));
+    }
+
+    /** The stored account, or an empty one at the starting level; unlike adminAccount this writes nothing. */
+    public CompletableFuture<BankAccount> readAccount(OfflinePlayer player) {
+        String name = player.getName() == null ? "Unknown" : player.getName();
+        return onDb("read bank account " + player.getUniqueId(), () -> loadAccountById(player.getUniqueId(), name));
     }
 
     public CompletableFuture<List<BankTransaction>> getRecentTransactions(UUID account, int limit) {
@@ -1603,15 +1690,18 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     public List<String> describeNextUpgrade(Player player) {
-        BankAccount account = getAccount(player);
+        return describeNextUpgrade(player, getAccount(player));
+    }
+
+    public List<String> describeNextUpgrade(OfflinePlayer player, BankAccount account) {
         BankLevel nextLevel = priced(levelManager.getNextLevel(account.level()).orElse(null));
         if (nextLevel == null) {
             return messages.lines("info.max-level");
         }
-        if (!hasUpgradeUnlocked(player)) {
+        if (!upgradeUnlocked(player, account)) {
             return messages.lines("info.upgrades-locked",
                     "required", money(getUpgradeUnlockCombinedBalance()),
-                    "combined", money(getCombinedBalance(player)));
+                    "combined", money(account.balance() + getWalletBalance(player)));
         }
         return messages.lines("info.next-upgrade",
                 "level", String.valueOf(nextLevel.level()),
@@ -1646,8 +1736,8 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     /** Empty if maxed or the next tier needs no items. */
-    public List<ItemRequirement> nextUpgradeItemRequirements(Player player) {
-        return levelManager.getNextLevel(getAccount(player).level())
+    public List<ItemRequirement> nextUpgradeItemRequirements(BankAccount account) {
+        return levelManager.getNextLevel(account.level())
                 .map(BankLevel::itemRequirements).orElse(List.of());
     }
 
@@ -1684,7 +1774,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         return Text.shortMoney(amount, plugin.getConfig().getString("settings.currency-symbol", "$"));
     }
 
-    public double getWalletBalance(Player player) {
+    public double getWalletBalance(OfflinePlayer player) {
         return vaultHook.getEconomy().getBalance(player);
     }
 
@@ -1695,7 +1785,10 @@ public final class BankService implements Listener, RoyalBankAPI {
 
 
     public String getInterestTimeRemaining(Player player) {
-        BankAccount account = getAccount(player);
+        return getInterestTimeRemaining(getAccount(player));
+    }
+
+    public String getInterestTimeRemaining(BankAccount account) {
         long cooldownSeconds = interestCooldownHours() * 3600L;
         long nextAllowed = account.lastInterestClaim() + cooldownSeconds;
         long now = Instant.now().getEpochSecond();
@@ -1713,7 +1806,7 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     // what the next claim pays: interest on the lowest balance held since the last claim
-    public double nextInterest(Player player, BankAccount account, BankLevel level) {
+    public double nextInterest(OfflinePlayer player, BankAccount account, BankLevel level) {
         return calculateInterest(account.minBalanceSinceClaim(), level, interestMultiplier(player));
     }
 
@@ -1746,15 +1839,16 @@ public final class BankService implements Listener, RoyalBankAPI {
         return clampInterestMultiplier(mayors.serverMultiplier(MAYOR_INTEREST_KEY), max);
     }
 
-    /** The mayor's multiplier times the best interest.permission-multipliers entry the player has. */
-    public double interestMultiplier(Player player) {
+    /** The mayor's multiplier times the best interest.permission-multipliers entry the player has; none while offline. */
+    public double interestMultiplier(OfflinePlayer player) {
         return interestMultiplier() * permissionMultiplier(player);
     }
 
-    private double permissionMultiplier(Player player) {
+    private double permissionMultiplier(OfflinePlayer offline) {
+        Player player = offline instanceof Player online ? online : offline.getPlayer();
         ConfigurationSection section = plugin.getConfig().getConfigurationSection("interest.permission-multipliers");
         double best = 0.0;
-        if (section != null) {
+        if (section != null && player != null) {
             for (String name : section.getKeys(false)) {
                 double multiplier = section.getDouble(name, 0.0);
                 if (multiplier > best && Double.isFinite(multiplier) && player.hasPermission("royalbank.interest." + name)) {
@@ -1774,7 +1868,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         return upgradeUnlocked(player, getAccount(player));
     }
 
-    private boolean upgradeUnlocked(Player player, BankAccount account) {
+    public boolean upgradeUnlocked(OfflinePlayer player, BankAccount account) {
         return account.level() > levelManager.getStartingLevel()
                 || account.balance() + getWalletBalance(player) >= getUpgradeUnlockCombinedBalance();
     }

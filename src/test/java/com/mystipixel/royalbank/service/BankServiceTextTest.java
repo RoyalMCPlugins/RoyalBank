@@ -76,6 +76,7 @@ class BankServiceTextTest {
         VaultHook vault = mock(VaultHook.class);
         when(vault.getEconomy()).thenReturn(economy);
         player = mock(Player.class);
+        when(player.isOnline()).thenReturn(true);
         when(player.getUniqueId()).thenReturn(UUID.randomUUID());
         when(player.getName()).thenReturn("Steve");
         service = new BankService(plugin, database, levels, vault, messages, threads.db);

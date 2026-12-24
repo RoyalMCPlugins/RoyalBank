@@ -67,6 +67,7 @@ leaderboard:
 
 transactions:
   max-per-player: 100
+  # Older history is removed at startup and once a day. false = keep everything.
   prune-on-startup: true
 
 # Storage backend. SQLITE (default, one server), MYSQL or MARIADB. Several servers can share one MySQL database.

@@ -45,8 +45,10 @@ admin:
     - "&7/bank admin setlevel <player> <level>"
     - "&7/bank admin reset <player> [confirm]"
     - "&7/bank admin transactions <player> [page] [type]"
+    - "&7/bank admin view <player>"
     - "&7/bank admin backup"
     - "&7/bank admin flags [clear]"
+    - "&7/bank admin payments [id] [bank|close]"
   usage:
     setbalance: "&cUsage: /bank admin setbalance <player> <amount>"
     addbalance: "&cUsage: /bank admin addbalance <player> <amount>"
@@ -74,6 +76,25 @@ admin:
   flags-line: "&c• &e{player} &7- {reason} &8({minutes}m ago)"
   # /bank admin reset asks players (not the console) to repeat the command with "confirm".
   reset-confirm: "&eThis empties {player}'s bank (&f{balance}&e) and resets its level. Type &f/bank admin reset {player} confirm"
+  # /bank admin view shows a player's bank menus without letting staff change anything.
+  view:
+    opened: "&eYou are looking at {player}'s bank. Nothing you click changes it."
+    look-only: "&eThis is {player}'s bank, so you can only look."
+    player-only: "&cOnly players can open a bank menu. Use /bank admin balance or /bank admin transactions."
+  # /bank admin payments: money that was on its way between a purse and the bank when something went wrong and
+  # that RoyalBank could not settle by itself.
+  payments:
+    waiting: "&c{count} unfinished bank payment(s) need a look: &f/bank admin payments"
+    header: "&eUnfinished payments ({count}):"
+    # {purse} is the purse now. If nothing else changed it, {purse_missing} means the money is missing and
+    # {purse_complete} means the player has it.
+    line: "&f{id} &e{player} &7{type} &f{amount} &8({minutes}m ago) &7Purse now &f{purse}&7. Missing at &f{purse_missing}&7, fine at &f{purse_complete}"
+    usage: "&7/bank admin payments <id> bank &8= put the money into the bank&7, /bank admin payments <id> close &8= nothing is missing"
+    empty: "&aNo unfinished payments."
+    returned: "&aPut {amount} &ainto {player}'s bank."
+    closed: "&aClosed the payment of {amount} &afor {player}. No money was moved."
+    gone: "&cNo unfinished payment starts with that id, or it was finished meanwhile."
+    not-saved: "&cThe database did not answer; please try again."
   # Results of the admin balance, level and reset commands.
   result:
     invalid-amount: "&cInvalid balance amount."
@@ -95,6 +116,11 @@ admin:
 amount:
   too-small: "&cAmount must be at least {minimum}."
   invalid: "&cThat is not a safe valid number. Minimum: {minimum}. &7Tip: use k/m/b/t, e.g. &f5m&7 = 5,000,000."
+
+# Payments between purse and bank that could not be finished at once.
+payment:
+  pending: "&eThe bank did not answer. Your {amount} &eis safe and is put right within a minute or so."
+  held: "&cYour payment of {amount} &cneeds staff attention. Please contact an admin."
 
 deposit:
   usage: "&cUsage: /bank deposit <amount|all|half|25%>"
@@ -265,6 +291,8 @@ notes:
   interest-to-purse: "Daily interest to purse"
   # The interest could not be paid to the purse, so the claim was undone.
   interest-reverted: "Daily interest to purse not paid"
+  # Money from a payment that was not finished when the server stopped.
+  recovered: "Unfinished payment put into the bank"
   # Wraps every admin note below. {staff} is who ran the command.
   admin-by: "{note} by {staff}"
   admin-set-balance: "Admin set balance"

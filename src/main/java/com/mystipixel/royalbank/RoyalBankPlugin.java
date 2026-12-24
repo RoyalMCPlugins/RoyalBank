@@ -18,6 +18,7 @@ import com.mystipixel.royalcommon.config.ConfigFile;
 import com.mystipixel.royalcommon.config.MissingKeys;
 import com.mystipixel.royalcommon.storage.DbExecutor;
 import com.mystipixel.royalcommon.storage.MainQueue;
+import com.mystipixel.royalcommon.storage.ServerId;
 import com.mystipixel.royalcommon.util.Startup;
 import net.milkbowl.vault.economy.Economy;
 import org.bstats.bukkit.Metrics;
@@ -35,6 +36,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.logging.Level;
 
 public final class RoyalBankPlugin extends JavaPlugin {
 
@@ -42,6 +44,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
     private static final int BSTATS_PLUGIN_ID = 31375;
     // longer than storage.mysql.lock-wait-seconds, so a statement waiting for a row lock can still end by itself
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(15);
+    private static final long TICKS_PER_DAY = 20L * 60 * 60 * 24;
     private ConfigFile config;
     private VaultHook vaultHook;
     private BankDatabase database;
@@ -149,8 +152,10 @@ public final class RoyalBankPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(textInput, this);
         this.bankGui = new BankGui(this, bankService, textInput);
         new ConfigValidator(this, levelManager, vaultHook).validate();
-        pruneTransactionsIfEnabled();
-        bankService.pruneTransferNotices();
+        checkUnfinishedPayments();
+        getServer().getScheduler().runTaskTimer(this, bankService::retryPayments, 20L * 10, 20L * 10);
+        cleanUp();
+        getServer().getScheduler().runTaskTimer(this, this::cleanUp, TICKS_PER_DAY, TICKS_PER_DAY);
         this.leaderboard = new Leaderboard(this, database, dbExecutor);
         startTimers();
 
@@ -243,6 +248,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
         if (bankService != null) {
             bankService.close();
+            bankService.retryPayments();
         }
         if (dbExecutor != null) {
             // actions in flight still finish, including a payout or a put-back that follows their transaction
@@ -260,14 +266,36 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
     }
 
+    // one tick in, so every economy plugin is up and nobody has joined yet
+    private void checkUnfinishedPayments() {
+        String serverId;
+        try {
+            serverId = ServerId.resolve(null, getDataFolder().toPath());
+        } catch (IOException | IllegalArgumentException exception) {
+            getLogger().log(Level.WARNING, "Could not read " + ServerId.FILE_NAME + "; payments an earlier crash left"
+                    + " unfinished are not looked at. See /bank admin payments.", exception);
+            return;
+        }
+        long wait = database.type() == BankDatabase.Type.MYSQL ? 20L * 60 : 1L;
+        getServer().getScheduler().runTask(this, () -> bankService.checkUnfinishedPayments(serverId,
+                work -> getServer().getScheduler().runTaskLater(this, work, wait)));
+    }
+
+    private void cleanUp() {
+        pruneTransactionsIfEnabled();
+        bankService.pruneTransferNotices();
+    }
+
     private void setupAuditSink() {
         if (getServer().getPluginManager().getPlugin("EconGuard") == null) {
+            bankService.keepFlags();
             return;
         }
         EconGuardAuditSink sink = new EconGuardAuditSink(getLogger());
         if (!sink.isBound()) {
             getLogger().warning("EconGuard is installed but has no record(...) bridge this RoyalBank version knows"
                     + " (update EconGuard); using RoyalBank's built-in anti-abuse instead.");
+            bankService.keepFlags();
             return;
         }
         bankService.setAuditSink(sink);

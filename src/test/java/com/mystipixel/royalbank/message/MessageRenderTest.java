@@ -133,7 +133,7 @@ class MessageRenderTest {
         assertEquals("&eCancelled, my wording.", messages.get("custom-cancelled"));
         assertEquals("&aDeposited " + MONEY + " &ainto your bank.", messages.get("deposit.success", "amount", MONEY));
         assertEquals("&cYou do not have permission to transfer money.", messages.get("permission.transfer"));
-        assertEquals(9, messages.lines("admin.usage-lines").size());
+        assertEquals(11, messages.lines("admin.usage-lines").size());
     }
 
     // before the bundled defaults, a missing prefix came from config.yml's settings.messages-prefix

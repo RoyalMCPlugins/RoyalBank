@@ -18,6 +18,7 @@ import java.util.Deque;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /**
  * Flags large bank transactions or balances and fast balance growth (parking). Purse-to-purse
@@ -34,11 +35,26 @@ public final class AbuseMonitor {
     private final MessageManager messages;
     private final Map<UUID, Deque<Sample>> velocity = new ConcurrentHashMap<>();
     private final Map<UUID, Flag> flags = new ConcurrentHashMap<>();
+    private Consumer<Flag> onFlag = flag -> { };
+    private Runnable onClear = () -> { };
     private volatile HttpClient httpClient;
 
     public AbuseMonitor(JavaPlugin plugin, MessageManager messages) {
         this.plugin = plugin;
         this.messages = messages;
+    }
+
+    /** Where new flags are stored and stored ones are deleted. */
+    public void storeFlags(Consumer<Flag> added, Runnable cleared) {
+        this.onFlag = added;
+        this.onClear = cleared;
+    }
+
+    /** Flags stored before the last restart. A flag raised since then is kept. */
+    public void restoreFlags(Collection<Flag> stored) {
+        for (Flag flag : stored) {
+            flags.putIfAbsent(flag.uuid(), flag);
+        }
     }
 
     /** Call after a successful balance change. {@code amount} is the money moved; old/new are bank balances. */
@@ -86,7 +102,9 @@ public final class AbuseMonitor {
 
         if (growthThreshold > 0 && total >= growthThreshold && !flags.containsKey(uuid)) {
             String reason = messages.get("alerts.growth-reason", "amount", money(total), "minutes", String.valueOf(windowMinutes));
-            flags.put(uuid, new Flag(uuid, safe(username), reason, now));
+            Flag flag = new Flag(uuid, safe(username), reason, now);
+            flags.put(uuid, flag);
+            onFlag.accept(flag);
             alert(messages.get("alerts.flagged", "player", safe(username), "reason", reason));
         }
     }
@@ -114,10 +132,7 @@ public final class AbuseMonitor {
 
     public void clearFlags() {
         flags.clear();
-    }
-
-    public boolean clearFlag(UUID uuid) {
-        return flags.remove(uuid) != null;
+        onClear.run();
     }
 
     /** Drops a player's transient velocity window (e.g. on quit). Flags are kept for review. */

@@ -131,6 +131,7 @@ class CoopContributionsPersistenceTest {
 
     private Player player(String name) {
         Player player = mock(Player.class);
+        when(player.isOnline()).thenReturn(true);
         when(player.getUniqueId()).thenReturn(UUID.randomUUID());
         when(player.getName()).thenReturn(name);
         return player;

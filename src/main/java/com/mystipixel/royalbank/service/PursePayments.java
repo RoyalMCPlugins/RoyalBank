@@ -1,0 +1,420 @@
+package com.mystipixel.royalbank.service;
+
+import com.mystipixel.royalbank.data.BankAccount;
+import com.mystipixel.royalbank.data.BankDatabase;
+import com.mystipixel.royalbank.data.Payment;
+import com.mystipixel.royalbank.hooks.VaultHook;
+import com.mystipixel.royalcommon.storage.DbExecutor;
+import net.milkbowl.vault.economy.Economy;
+import net.milkbowl.vault.economy.EconomyResponse;
+import org.bukkit.Bukkit;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.entity.Player;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/**
+ * Moves money between purses and accounts. The purse belongs to another plugin and cannot take part in a
+ * database transaction, so every payment is recorded in bank_payments before its first side changes and
+ * removed in the same transaction as, or right after, its second. What the database does not answer is
+ * tried again; what a stopped server left behind is compared with the purse at the next start.
+ *
+ * <p>Main thread only. A purse call that throws may or may not have moved the money, so it is never repeated:
+ * the record stays for staff (/bank admin payments).
+ */
+final class PursePayments {
+
+    /** Runs database work; blocking for the synchronous API. */
+    interface Db {
+        <T> CompletableFuture<T> run(boolean blocking, String label, Callable<T> work);
+    }
+
+    /** A payment out of a purse that has been taken but is not in the account yet. */
+    record Charge(Payment payment, Economy economy, Player player, String operation, boolean blocking) {
+    }
+
+    /**
+     * How a charge ended.
+     *
+     * @param saved the account has it; result is then what the rule returned
+     * @param result also the rule's when it turned the money down; null when the database failed
+     * @param refunded for a charge that was not saved: whether the purse has its money back
+     */
+    record Settled<R>(boolean saved, BankAccount account, R result, boolean refunded) {
+    }
+
+    /** Paid says whether the purse took the money; empty when that is not known. */
+    record Payout(Optional<Boolean> paid, String error) {
+    }
+
+    // step: one attempt, blocking or not; empty when the database did not answer
+    private record Retry(UUID player, Function<Boolean, CompletableFuture<Optional<OperationResult>>> step) {
+    }
+
+    // a payment this young may still be running on another server
+    private static final long LISTED_AFTER_SECONDS = 60L;
+
+    private final BankDatabase database;
+    private final VaultHook vault;
+    private final Db db;
+    private final Logger logger;
+    private final Function<Double, String> money;
+    private final BiConsumer<Player, OperationResult> tell;
+    private String server = "server";
+    private final Map<UUID, Retry> retries = new LinkedHashMap<>();
+    private int waitingForStaff;
+
+    PursePayments(BankDatabase database, VaultHook vault, Db db, Logger logger, Function<Double, String> money,
+                  BiConsumer<Player, OperationResult> tell) {
+        this.database = database;
+        this.vault = vault;
+        this.db = db;
+        this.logger = logger;
+        this.money = money;
+        this.tell = tell;
+    }
+
+    Payment payment(Payment.Kind kind, UUID account, Player player, double amount, Economy economy) {
+        return new Payment(UUID.randomUUID(), server, account, player.getUniqueId(), player.getName(), kind, Payment.State.OPEN,
+                amount, economy.getBalance(player), economyName(economy), Instant.now().getEpochSecond());
+    }
+
+    private static String economyName(Economy economy) {
+        return String.valueOf(economy.getName());
+    }
+
+    /** Records the charge, then takes it from the purse. Empty when that worked, otherwise the player's answer. */
+    CompletableFuture<Optional<OperationResult>> take(Charge charge, Function<String, OperationResult> refused) {
+        Payment payment = charge.payment();
+        return db.run(charge.blocking(), "record " + describe(payment), () -> {
+            database.openPayment(payment);
+            return true;
+        }).handle((opened, failure) -> {
+            if (failure != null) {
+                // the row may be there all the same, but no money moved
+                close(payment);
+                return Optional.of(OperationResult.fail("account.unavailable"));
+            }
+            if (!charge.player().isOnline()) {
+                close(payment);
+                return Optional.of(OperationResult.fail("account.unavailable"));
+            }
+            // an item-only upgrade costs nothing, and some economies reject a zero amount
+            if (payment.amount() <= 0.0) {
+                return Optional.empty();
+            }
+            EconomyResponse response;
+            try {
+                response = charge.economy().withdrawPlayer(charge.player(), payment.amount());
+            } catch (RuntimeException | LinkageError e) {
+                hold(payment, "the economy plugin failed while taking it from the purse", e);
+                return Optional.of(OperationResult.fail("payment.held", "amount", money.apply(payment.amount())));
+            }
+            if (!response.transactionSuccess()) {
+                close(payment);
+                return Optional.of(refused.apply(String.valueOf(response.errorMessage)));
+            }
+            return Optional.empty();
+        });
+    }
+
+    /**
+     * Puts a taken charge into the account as rule decides, or back into the purse when it cannot be saved. then
+     * gives the player's answer. When the database does not even say whether it was saved, the player is told to
+     * wait and then runs once the answer is known.
+     */
+    <R> CompletableFuture<OperationResult> settle(Charge charge, BankDatabase.NewAccount key, BankDatabase.CoopRule<R> rule,
+                                                  Function<Settled<R>, CompletableFuture<OperationResult>> then) {
+        Payment payment = charge.payment();
+        // the last decision is the one that was saved, if any was
+        AtomicReference<BankDatabase.Change<R>> decided = new AtomicReference<>();
+        return db.run(charge.blocking(), "settle " + describe(payment), () -> database.settlePayment(payment.id(), key,
+                (current, depositors, nextSeq) -> {
+                    BankDatabase.Change<R> change = rule.decide(current, depositors, nextSeq);
+                    decided.set(change);
+                    return change;
+                })).handle((settlement, failure) -> {
+            if (failure != null) {
+                return orLater(payment, charge.blocking(), blocking -> giveUp(charge, key, decided, then, blocking));
+            }
+            if (!settlement.open()) {
+                return closedElsewhere(payment);
+            }
+            if (settlement.change().written()) {
+                return then.apply(new Settled<>(true, settlement.account(), settlement.change().result(), false));
+            }
+            return then.apply(new Settled<>(false, settlement.account(), settlement.change().result(), refund(charge)));
+        }).thenCompose(result -> result);
+    }
+
+    // the settlement failed: find out whether it was saved all the same, and refund the purse if not
+    private <R> CompletableFuture<Optional<OperationResult>> giveUp(Charge charge, BankDatabase.NewAccount key,
+            AtomicReference<BankDatabase.Change<R>> decided, Function<Settled<R>, CompletableFuture<OperationResult>> then, boolean blocking) {
+        Payment payment = charge.payment();
+        return db.run(blocking, "cancel " + describe(payment), () -> database.<R>cancelPayment(payment.id(), key))
+                .handle((settlement, failure) -> {
+                    if (failure != null) {
+                        return CompletableFuture.completedFuture(Optional.<OperationResult>empty());
+                    }
+                    CompletableFuture<OperationResult> answer;
+                    if (settlement.open()) {
+                        answer = then.apply(new Settled<>(false, settlement.account(), null, refund(charge)));
+                    } else if (decided.get() != null && decided.get().written()) {
+                        answer = then.apply(new Settled<>(true, settlement.account(), decided.get().result(), false));
+                    } else {
+                        answer = closedElsewhere(payment);
+                    }
+                    return answer.thenApply(Optional::of);
+                }).thenCompose(result -> result);
+    }
+
+    // staff closed it while it was waiting for the database
+    private CompletableFuture<OperationResult> closedElsewhere(Payment payment) {
+        logger.warning("The " + describe(payment) + " was closed by staff before it was finished; nothing more is done with it.");
+        return CompletableFuture.completedFuture(OperationResult.fail("payment.held", "amount", money.apply(payment.amount())));
+    }
+
+    /** Gives a payment marked REFUND back to the purse. False when the purse did not take it. */
+    boolean refund(Charge charge) {
+        Payment payment = charge.payment();
+        Payout payout = pay(payment, charge.economy(), charge.player());
+        if (payout.paid().isPresent() && !payout.paid().get()) {
+            logger.severe("RoyalBank: could not refund the " + describe(payment) + " after its " + charge.operation()
+                    + " was not saved. Vault: " + payout.error() + ". See /bank admin payments.");
+            keepTrying(payment, () -> db.run(false, "mark " + describe(payment) + " as owed", () -> {
+                database.markPaymentOwed(payment.id());
+                return true;
+            }));
+            waitingForStaff++;
+        }
+        return payout.paid().orElse(false);
+    }
+
+    /** Pays the recorded amount into the purse, once, and removes the record when the purse took it. */
+    Payout pay(Payment payment, Economy economy, Player player) {
+        if (payment.amount() <= 0.0) {
+            close(payment);
+            return new Payout(Optional.of(true), null);
+        }
+        EconomyResponse response;
+        try {
+            response = economy.depositPlayer(player, payment.amount());
+        } catch (RuntimeException | LinkageError e) {
+            hold(payment, "the economy plugin failed while paying it to the purse", e);
+            return new Payout(Optional.empty(), String.valueOf(e.getMessage()));
+        }
+        if (response.transactionSuccess()) {
+            close(payment);
+            return new Payout(Optional.of(true), null);
+        }
+        return new Payout(Optional.of(false), String.valueOf(response.errorMessage));
+    }
+
+    /**
+     * Undoes a payout that did not reach the purse: rule puts the money back into the account. onReturned runs
+     * when that was saved. A payment that is no longer recorded was never saved or is back already.
+     */
+    CompletableFuture<OperationResult> takeBack(Payment payment, BankDatabase.NewAccount key, BankDatabase.CoopRule<Boolean> rule,
+                                                boolean blockFirst, Consumer<BankAccount> onReturned,
+                                                OperationResult returned, OperationResult refused) {
+        return orLater(payment, blockFirst, blocking -> db.run(blocking, "put back " + describe(payment),
+                () -> database.settlePayment(payment.id(), key, rule)).handle((settlement, failure) -> {
+            if (failure != null) {
+                return Optional.empty();
+            }
+            if (settlement.open() && !settlement.change().written()) {
+                logger.severe("RoyalBank: the " + describe(payment) + " did not reach the purse and could not be put back."
+                        + " See /bank admin payments.");
+                waitingForStaff++;
+                return Optional.of(refused);
+            }
+            onReturned.accept(settlement.account());
+            return Optional.of(returned);
+        }));
+    }
+
+    // runs step now; without an answer from the database it is repeated by retry() and the player is told to wait
+    private CompletableFuture<OperationResult> orLater(Payment payment, boolean blocking,
+                                                       Function<Boolean, CompletableFuture<Optional<OperationResult>>> step) {
+        return step.apply(blocking).thenApply(answer -> answer.orElseGet(() -> {
+            retries.put(payment.id(), new Retry(payment.player(), step));
+            logger.warning("The database did not answer for the " + describe(payment) + "; trying again until it does.");
+            return OperationResult.fail("payment.pending", "amount", money.apply(payment.amount()));
+        }));
+    }
+
+    private void close(Payment payment) {
+        keepTrying(payment, () -> db.run(false, "close " + describe(payment), () -> database.closePayment(payment.id())));
+    }
+
+    private void keepTrying(Payment payment, Supplier<CompletableFuture<Boolean>> work) {
+        Function<Boolean, CompletableFuture<Optional<OperationResult>>> step = blocking -> work.get()
+                .handle((done, failure) -> failure == null ? Optional.of(OperationResult.silent()) : Optional.empty());
+        step.apply(false).thenAccept(answer -> {
+            if (answer.isEmpty()) {
+                retries.put(payment.id(), new Retry(payment.player(), step));
+            }
+        });
+    }
+
+    private void hold(Payment payment, String why, Throwable cause) {
+        waitingForStaff++;
+        logger.log(Level.SEVERE, "RoyalBank: the " + describe(payment) + " is on hold: " + why
+                + ", so it is not known whether the purse changed. See /bank admin payments.", cause);
+    }
+
+    /** Another attempt at everything the database did not answer; every few seconds and once at shutdown. */
+    void retry() {
+        List<Map.Entry<UUID, Retry>> due = List.copyOf(new LinkedHashMap<>(retries).entrySet());
+        retries.clear();
+        for (Map.Entry<UUID, Retry> entry : due) {
+            Retry retry = entry.getValue();
+            retry.step().apply(false).whenComplete((answer, failure) -> {
+                if (failure != null) {
+                    logger.log(Level.SEVERE, "RoyalBank: payment " + entry.getKey() + " could not be finished."
+                            + " See /bank admin payments.", failure);
+                } else if (answer.isEmpty()) {
+                    retries.put(entry.getKey(), retry);
+                } else {
+                    Player player = Bukkit.getPlayer(retry.player());
+                    if (player != null) {
+                        tell.accept(player, answer.get());
+                    }
+                }
+            });
+        }
+    }
+
+    boolean hasRetries() {
+        return !retries.isEmpty();
+    }
+
+    // --- payments a stopped server left behind
+
+    private record Seen(Payment payment, Payment.Verdict verdict) {
+    }
+
+    /**
+     * Compares what this server left behind with the purses. Call it right after the start, before anyone joins
+     * and changes a purse. later runs the second half: at once on SQLite, after a while on a shared database,
+     * where a copied server id could make another server's running payment look like one of ours.
+     */
+    CompletableFuture<Integer> checkLeftBehind(String serverId, Executor later,
+                                               Function<Payment, CompletableFuture<Boolean>> putIntoBank) {
+        server = serverId;
+        long now = Instant.now().getEpochSecond();
+        return db.run(false, "read unfinished payments", database::openPayments).thenCompose(payments -> {
+            List<Seen> seen = new ArrayList<>();
+            int others = 0;
+            for (Payment payment : payments) {
+                if (payment.server().equals(serverId)) {
+                    seen.add(new Seen(payment, judge(payment)));
+                } else if (payment.createdAt() <= now - LISTED_AFTER_SECONDS) {
+                    others++;
+                }
+            }
+            waitingForStaff += others;
+            CompletableFuture<Integer> result = new CompletableFuture<>();
+            later.execute(() -> resolve(seen, putIntoBank).whenComplete((left, failure) -> {
+                waitingForStaff += left == null ? seen.size() : left;
+                if (waitingForStaff > 0) {
+                    logger.warning(waitingForStaff + " bank payment(s) were not finished when a server stopped and need"
+                            + " a look: /bank admin payments");
+                }
+                result.complete(waitingForStaff);
+            }));
+            return result;
+        });
+    }
+
+    private Payment.Verdict judge(Payment payment) {
+        try {
+            Economy economy = vault.getEconomy();
+            return payment.judge(economy.getBalance(Bukkit.getOfflinePlayer(payment.player())), economyName(economy));
+        } catch (RuntimeException | LinkageError e) {
+            logger.log(Level.WARNING, "Could not read the purse of " + payment.playerName(), e);
+            return Payment.Verdict.UNCLEAR;
+        }
+    }
+
+    // how many are left for staff
+    private CompletableFuture<Integer> resolve(List<Seen> seen, Function<Payment, CompletableFuture<Boolean>> putIntoBank) {
+        CompletableFuture<Integer> left = CompletableFuture.completedFuture(0);
+        for (Seen one : seen) {
+            left = left.thenCompose(count -> resolve(one, putIntoBank).handle((done, failure) ->
+                    failure == null && done ? count : count + 1));
+        }
+        return left;
+    }
+
+    private CompletableFuture<Boolean> resolve(Seen seen, Function<Payment, CompletableFuture<Boolean>> putIntoBank) {
+        Payment payment = seen.payment();
+        return switch (seen.verdict()) {
+            case UNCLEAR -> CompletableFuture.completedFuture(false);
+            case NOTHING_MISSING -> db.run(false, "close " + describe(payment), () -> {
+                database.closePayment(payment.id());
+                return true;
+            }).thenApply(closed -> {
+                logger.info("The unfinished " + describe(payment) + " is closed: the purse has the money.");
+                return true;
+            });
+            case MISSING -> putIntoBank.apply(payment).thenApply(paid -> {
+                logger.info("The unfinished " + describe(payment) + " went into the bank: the purse did not have the money.");
+                return true;
+            });
+        };
+    }
+
+    // --- staff
+
+    /** Payments that are not finished and are not just running right now. */
+    CompletableFuture<List<Payment>> unfinished() {
+        long before = Instant.now().getEpochSecond() - LISTED_AFTER_SECONDS;
+        return db.run(false, "read unfinished payments", database::openPayments).thenApply(payments -> {
+            List<Payment> old = payments.stream()
+                    .filter(payment -> payment.createdAt() <= before && !retries.containsKey(payment.id())).toList();
+            waitingForStaff = old.size();
+            return old;
+        });
+    }
+
+    int waitingForStaff() {
+        return waitingForStaff;
+    }
+
+    CompletableFuture<Boolean> closeByStaff(Payment payment) {
+        return db.run(false, "close " + describe(payment), () -> database.closePayment(payment.id()));
+    }
+
+    /** The player's purse now, for staff to compare; empty when the economy cannot say. */
+    Optional<Double> purse(Payment payment) {
+        try {
+            OfflinePlayer player = Bukkit.getOfflinePlayer(payment.player());
+            return Optional.of(vault.getEconomy().getBalance(player));
+        } catch (RuntimeException | LinkageError e) {
+            return Optional.empty();
+        }
+    }
+
+    String describe(Payment payment) {
+        return payment.kind().name().toLowerCase(Locale.ROOT).replace('_', ' ') + " of " + money.apply(payment.amount())
+                + " for " + payment.playerName() + " (" + payment.player() + ", payment " + payment.id().toString().substring(0, 8) + ")";
+    }
+}
