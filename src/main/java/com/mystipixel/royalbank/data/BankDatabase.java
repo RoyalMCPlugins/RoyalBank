@@ -366,7 +366,8 @@ public final class BankDatabase {
 
     /**
      * Creates the account if it is missing and never overwrites one that exists; a changed name only updates
-     * the username. On a database failure it logs and returns an unsaved starting account.
+     * the username. On a database failure it logs and throws {@link AccountLoadException}, so a failed read is
+     * never mistaken for an empty account.
      */
     public BankAccount getOrCreateAccount(OfflinePlayer player, int startingLevel) {
         String name = player.getName();
@@ -378,7 +379,14 @@ public final class BankDatabase {
             return db.inTransaction(tx -> lockOrCreate(tx, key));
         } catch (SQLException exception) {
             plugin.getLogger().severe("Could not load bank account " + key.uuid() + ": " + exception.getMessage());
-            return new BankAccount(key.uuid(), key.username(), 0.0, key.level(), 0L, false);
+            throw new AccountLoadException(key.uuid(), exception);
+        }
+    }
+
+    /** The account row could not be read or created. */
+    public static final class AccountLoadException extends RuntimeException {
+        public AccountLoadException(UUID uuid, Throwable cause) {
+            super("Could not load bank account " + uuid, cause);
         }
     }
 
@@ -390,8 +398,9 @@ public final class BankDatabase {
                 return resultSet.next() ? Optional.of(readAccount(resultSet)) : Optional.empty();
             }
         } catch (SQLException exception) {
+            // a failed read must not look like "no account": an export would then hand out an empty snapshot
             plugin.getLogger().severe("Could not load bank account " + uuid + ": " + exception.getMessage());
-            return Optional.empty();
+            throw new AccountLoadException(uuid, exception);
         }
     }
 

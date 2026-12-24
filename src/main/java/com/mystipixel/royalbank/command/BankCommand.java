@@ -107,7 +107,8 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (refresher == null) {
             bankService.ensureLoaded(player, show);
         } else {
-            refresher.refresh(player, show);
+            // the refresh only re-reads rows already stored; an account that never loaded is loaded here
+            refresher.refresh(player, () -> bankService.ensureLoaded(player, show));
         }
     }
 
@@ -116,8 +117,15 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             messages.send(sender, "permission.admin");
             return true;
         }
-        plugin.reloadRoyalBank();
-        messages.send(sender, "reload-success", "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        boolean levelsLoaded = plugin.reloadRoyalBank();
+        messages.send(sender, levelsLoaded ? "reload-success" : "reload-kept-levels",
+                "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        // the console already has these in the log
+        if (sender instanceof Player) {
+            for (String problem : levelManager.getProblems()) {
+                messages.send(sender, "reload-problem", "problem", problem);
+            }
+        }
         return true;
     }
 
@@ -259,10 +267,16 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (target == null) {
             return;
         }
-        bankService.adminAccount(target).thenAccept(account -> messages.send(sender, "admin.balance-line",
-                "player", String.valueOf(account.username()),
-                "balance", bankService.money(account.balance()),
-                "level", String.valueOf(account.level())));
+        bankService.adminAccount(target).whenComplete((account, failure) -> {
+            if (failure != null) {
+                messages.send(sender, "admin.account-unavailable", "player", String.valueOf(target.getName()));
+                return;
+            }
+            messages.send(sender, "admin.balance-line",
+                    "player", String.valueOf(account.username()),
+                    "balance", bankService.money(account.balance()),
+                    "level", String.valueOf(account.level()));
+        });
     }
 
     private void handleAdminSetBalance(CommandSender sender, String[] args) {

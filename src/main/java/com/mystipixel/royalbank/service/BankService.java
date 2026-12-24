@@ -58,6 +58,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -74,6 +75,7 @@ public final class BankService implements Listener, RoyalBankAPI {
     private static final String MAYOR_INTEREST_KEY = "bank_interest";
     // how long a login waits for its account before joining without it (it is then loaded after the join)
     private static final long LOGIN_LOAD_TIMEOUT_SECONDS = 10L;
+    private static final long JOIN_RETRY_TICKS = 20L * 30;
     // a login that never turned into a join (kicked, banned) leaves its preloaded row this long at most
     private static final long PRELOAD_KEEP_NANOS = TimeUnit.MINUTES.toNanos(1);
     private static final int PRUNE_BATCH = 200;
@@ -222,13 +224,31 @@ public final class BankService implements Listener, RoyalBankAPI {
             cache.put(loaded.account());
             afterJoinLoad(player);
         } else {
-            loadAccount(player).whenComplete((account, failure) -> afterJoinLoad(player));
+            loadAccount(player).whenComplete((account, failure) -> {
+                if (failure == null) {
+                    afterJoinLoad(player);
+                } else {
+                    retryJoinLoad(player);
+                }
+            });
         }
         notifyPendingFlags(player);
     }
 
+    // one more try after a failed join load (database restart, pool timeout); /bank loads it again on use
+    private void retryJoinLoad(Player player) {
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (closed || !player.isOnline() || cache.get(player.getUniqueId()).isPresent()) {
+                return;
+            }
+            loadAccount(player).thenAccept(account -> afterJoinLoad(player));
+        }, JOIN_RETRY_TICKS);
+    }
+
     private void afterJoinLoad(Player player) {
-        if (!player.isOnline() || !plugin.getConfig().getBoolean("settings.interest-on-join", true)) {
+        // never auto-claim on an account that did not load
+        if (!player.isOnline() || cache.get(player.getUniqueId()).isEmpty()
+                || !plugin.getConfig().getBoolean("settings.interest-on-join", true)) {
             return;
         }
         // only a payout is announced at join (silent interest reads as a bug), delayed past join messages
@@ -277,17 +297,35 @@ public final class BankService implements Listener, RoyalBankAPI {
         preloaded.remove(uuid);
     }
 
-    /** Runs then on the main thread once the player's account is cached; loads it first when it is not. */
+    /**
+     * Runs then on the main thread once the player's account is cached; loads it first when it is not. When the
+     * load fails the player is told the bank is unavailable and then does not run.
+     */
     public void ensureLoaded(Player player, Runnable then) {
         if (cache.get(player.getUniqueId()).isPresent()) {
             then.run();
             return;
         }
         loadAccount(player).whenComplete((account, failure) -> {
-            if (player.isOnline()) {
+            if (!player.isOnline()) {
+                return;
+            }
+            if (failure == null && cache.get(player.getUniqueId()).isPresent()) {
                 then.run();
+            } else {
+                messages.send(player, "account.unavailable");
             }
         });
+    }
+
+    // runs action on the player's account, or answers "bank unavailable" when it cannot be loaded
+    private CompletableFuture<OperationResult> withAccount(Player player,
+                                                           Function<BankAccount, CompletableFuture<OperationResult>> action) {
+        return accountFor(player)
+                .handle((account, failure) -> failure == null
+                        ? action.apply(account)
+                        : done(OperationResult.fail("account.unavailable")))
+                .thenCompose(result -> result);
     }
 
     // the cached row, for display; money decisions re-read the locked row inside their transaction
@@ -349,6 +387,9 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     private boolean compensateDeposit(Economy eco, Player player, double amount, String operation) {
+        if (amount <= 0.0) {
+            return true;
+        }
         EconomyResponse response = eco.depositPlayer(player, amount);
         if (!response.transactionSuccess()) {
             plugin.getLogger().severe("RoyalBank: FAILED to refund " + money(amount) + " to " + player.getName()
@@ -382,7 +423,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             if (sanitized < minimum) {
                 return done(OperationResult.fail("amount.too-small", "minimum", money(minimum)));
             }
-            return accountFor(player).thenCompose(account -> depositFrom(player, account, sanitized));
+            return withAccount(player, account -> depositFrom(player, account, sanitized));
         });
     }
 
@@ -573,6 +614,11 @@ public final class BankService implements Listener, RoyalBankAPI {
                     change.result().before(), senderUpdated.balance(), false, recipientId, recipientName);
             report(recipientId, recipientName, "transfer-received", sent,
                     change.result().after(), recipientUpdated.balance(), true, senderId, senderName);
+            Player online = Bukkit.getPlayer(recipientId);
+            if (online != null) {
+                messages.send(online, "transfer.received", "amount", money(sent), "player", senderName,
+                        "balance", money(recipientUpdated.balance()));
+            }
             return change.result().result();
         });
     }
@@ -691,7 +737,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             return new UpgradeView(true, account.level(), "", 0.0, "", getEffectiveLevel(account.level()).maxBalance());
         }
         return new UpgradeView(false, next.level(), next.name(), next.upgradeMoneyCost(),
-                itemCostText(next.itemRequirements()), next.maxBalance());
+                itemCostText(next), next.maxBalance());
     }
 
     @Override
@@ -895,6 +941,9 @@ public final class BankService implements Listener, RoyalBankAPI {
         if (next == null) {
             return done(OperationResult.fail("account.upgrade.max-level"));
         }
+        if (levelManager.isUpgradeDisabled(next.level())) {
+            return done(OperationResult.fail("upgrade.unavailable"));
+        }
         // one provider for the whole operation, so a refund goes back where the money came from
         Economy eco = vaultHook.getEconomy();
         if (!eco.has(purse, next.upgradeMoneyCost())) {
@@ -904,7 +953,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         if (!missing.isEmpty()) {
             return done(OperationResult.fail("upgrade.missing-items", "items", joinItems(missing)));
         }
-        EconomyResponse response = eco.withdrawPlayer(purse, next.upgradeMoneyCost());
+        EconomyResponse response = chargeUpgrade(eco, purse, next.upgradeMoneyCost());
         if (!response.transactionSuccess()) {
             return done(OperationResult.fail("upgrade.failed", "reason", String.valueOf(response.errorMessage)));
         }
@@ -930,6 +979,14 @@ public final class BankService implements Listener, RoyalBankAPI {
                         return OperationResult.fail("upgrade.missing-items", "items", joinItems(getMissingItems(purse, next.itemRequirements())));
                     });
                 });
+    }
+
+    // an item-only upgrade (money: 0) never reaches Vault: some economies reject a zero amount
+    private static EconomyResponse chargeUpgrade(Economy eco, Player player, double cost) {
+        if (cost <= 0.0) {
+            return new EconomyResponse(0.0, 0.0, EconomyResponse.ResponseType.SUCCESS, null);
+        }
+        return eco.withdrawPlayer(player, cost);
     }
 
     private void logKeptUpgrade(Player player, UUID accountId) {
@@ -960,13 +1017,16 @@ public final class BankService implements Listener, RoyalBankAPI {
     }
 
     public CompletableFuture<OperationResult> upgrade(Player player) {
-        return guarded(player.getUniqueId(), "upgrade", () -> accountFor(player).thenCompose(account -> upgradeFrom(player, account)));
+        return guarded(player.getUniqueId(), "upgrade", () -> withAccount(player, account -> upgradeFrom(player, account)));
     }
 
     private CompletableFuture<OperationResult> upgradeFrom(Player player, BankAccount account) {
         BankLevel nextLevel = levelManager.getNextLevel(account.level()).orElse(null);
         if (nextLevel == null) {
             return done(OperationResult.fail("upgrade.max-level"));
+        }
+        if (levelManager.isUpgradeDisabled(nextLevel.level())) {
+            return done(OperationResult.fail("upgrade.unavailable"));
         }
 
         if (!upgradeUnlocked(player, account)) {
@@ -984,7 +1044,7 @@ public final class BankService implements Listener, RoyalBankAPI {
             return done(OperationResult.fail("upgrade.missing-items", "items", joinItems(missingItems)));
         }
 
-        EconomyResponse response = eco.withdrawPlayer(player, nextLevel.upgradeMoneyCost());
+        EconomyResponse response = chargeUpgrade(eco, player, nextLevel.upgradeMoneyCost());
         if (!response.transactionSuccess()) {
             return done(OperationResult.fail("upgrade.failed", "reason", String.valueOf(response.errorMessage)));
         }
@@ -1310,9 +1370,17 @@ public final class BankService implements Listener, RoyalBankAPI {
                 "level", String.valueOf(nextLevel.level()),
                 "level_name", nextLevel.name(),
                 "money_cost", money(nextLevel.upgradeMoneyCost()),
-                "item_cost", itemCostText(nextLevel.itemRequirements()),
+                "item_cost", itemCostText(nextLevel),
                 "max_balance", money(nextLevel.maxBalance()),
                 "max_interest", money(nextLevel.maxInterest()));
+    }
+
+    // a level whose item lines could not be read says so, rather than look money-only
+    private String itemCostText(BankLevel level) {
+        if (levelManager.isUpgradeDisabled(level.level())) {
+            return messages.get("format.upgrade-unavailable");
+        }
+        return itemCostText(level.itemRequirements());
     }
 
     private String itemCostText(List<ItemRequirement> requirements) {
@@ -1421,8 +1489,12 @@ public final class BankService implements Listener, RoyalBankAPI {
         return plugin.getConfig().getDouble("settings.upgrade-unlock-combined-balance", 10_000_000.0);
     }
 
+    // at least one hour: 0 or less would let /bank interest pay out back to back. Tests lower the floor.
+    long minimumInterestCooldownHours = 1L;
+
     private long interestCooldownHours() {
-        return plugin.getConfig().getLong("settings.interest-cooldown-hours", DEFAULT_INTEREST_COOLDOWN_HOURS);
+        return Math.max(minimumInterestCooldownHours,
+                plugin.getConfig().getLong("settings.interest-cooldown-hours", DEFAULT_INTEREST_COOLDOWN_HOURS));
     }
 
     private double round(double value) {

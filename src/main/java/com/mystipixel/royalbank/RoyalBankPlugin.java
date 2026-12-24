@@ -214,7 +214,13 @@ public final class RoyalBankPlugin extends JavaPlugin {
             return;
         }
         try {
-            bankService.setAuditSink(new com.mystipixel.royalbank.hooks.EconGuardAuditSink(getLogger()));
+            var sink = new com.mystipixel.royalbank.hooks.EconGuardAuditSink(getLogger());
+            if (!sink.isBound()) {
+                getLogger().warning("EconGuard is installed but has no record(...) bridge this RoyalBank version knows"
+                        + " (update EconGuard); using RoyalBank's built-in anti-abuse instead.");
+                return;
+            }
+            bankService.setAuditSink(sink);
             getLogger().info("EconGuard detected; reporting bank activity to the central anti-abuse core.");
         } catch (Throwable throwable) {
             getLogger().warning("EconGuard present but its hook failed to load (" + throwable.getMessage()
@@ -240,11 +246,12 @@ public final class RoyalBankPlugin extends JavaPlugin {
         metrics.addCustomChart(new SimplePie("upgrade_unlock_enabled", () -> String.valueOf(getConfig().getDouble("settings.upgrade-unlock-combined-balance", 0.0) > 0.0)));
     }
 
-    public void reloadRoyalBank() {
+    /** False when config.yml had no valid levels, so the levels loaded before were kept (or none exist). */
+    public boolean reloadRoyalBank() {
         reloadConfig();
         messageManager.reload();
-        levelManager.reload();
-        if (levelManager.getLevels().isEmpty()) {
+        boolean levelsLoaded = levelManager.reload();
+        if (!levelsLoaded && levelManager.getLevels().isEmpty()) {
             getLogger().severe("Reload failed: no valid RoyalBank levels are configured. Keeping plugin enabled, but bank actions may fail until config is fixed.");
         }
         if (bankGui != null) {
@@ -252,6 +259,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
         new ConfigValidator(this, levelManager).validate();
         startBalanceRefresher();
+        return levelsLoaded;
     }
 
     public BankDatabase getDatabase() {
