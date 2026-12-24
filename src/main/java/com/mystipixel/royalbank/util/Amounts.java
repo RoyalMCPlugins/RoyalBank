@@ -12,6 +12,15 @@ public final class Amounts {
     private Amounts() {
     }
 
+    /** The digits after the decimal point bank balances keep. */
+    public static int decimals(JavaPlugin plugin) {
+        return Math.max(0, Math.min(6, plugin.getConfig().getInt("settings.amount-limits.decimal-places", 2)));
+    }
+
+    public static double roundDown(double amount, int decimals) {
+        return BigDecimal.valueOf(amount).setScale(decimals, RoundingMode.DOWN).doubleValue();
+    }
+
     public static double sanitize(JavaPlugin plugin, double amount) {
         if (!Double.isFinite(amount) || amount <= 0.0) {
             return 0.0;
@@ -22,16 +31,14 @@ public final class Amounts {
             return 0.0;
         }
 
-        int decimals = Math.max(0, Math.min(6, plugin.getConfig().getInt("settings.amount-limits.decimal-places", 2)));
-        return BigDecimal.valueOf(amount).setScale(decimals, RoundingMode.DOWN).doubleValue();
+        return roundDown(amount, decimals(plugin));
     }
 
     public static double roundNonNegative(JavaPlugin plugin, double amount) {
         if (!Double.isFinite(amount) || amount < 0.0) {
             return -1.0;
         }
-        int decimals = Math.max(0, Math.min(6, plugin.getConfig().getInt("settings.amount-limits.decimal-places", 2)));
-        return BigDecimal.valueOf(amount).setScale(decimals, RoundingMode.DOWN).doubleValue();
+        return roundDown(amount, decimals(plugin));
     }
 
     public static Double parse(JavaPlugin plugin, String raw) {

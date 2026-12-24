@@ -4,6 +4,8 @@ player-only: "Only players can use player bank commands. Use /bank admin for sta
 reload-success: "&aRoyalBank reloaded. Loaded levels: {levels}"
 # One line per config problem found by /bank reload (sent to players; the console has them in the log).
 reload-problem: "&e{problem}"
+# /bank reload: a file with a YAML mistake is not loaded. {problem} names the file and the line.
+reload-broken-file: "&cNot reloaded: {problem}. The values from before stay in use until it is fixed."
 # /bank reload found no valid levels in config.yml and kept the ones already loaded.
 reload-kept-levels: "&cRoyalBank reloaded, but config.yml has no valid levels, so the old levels {levels} were kept."
 unknown-command: "&cUnknown subcommand. Use /bank, /bank deposit, /bank withdraw, /bank upgrade, /bank interest, /bank info, or /bank admin."

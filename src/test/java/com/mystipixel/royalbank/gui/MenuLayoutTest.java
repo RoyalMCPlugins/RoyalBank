@@ -87,16 +87,22 @@ class MenuLayoutTest {
     void oldMenuFileFallsBackToBundledTextButKeepsItsOwnLayout(@TempDir Path dir) throws IOException {
         Path file = dir.resolve("transactions.yml");
         Files.writeString(file, "rows: 6\n");
-        MenuTemplate template = MenuTemplate.load(file.toFile(), load("gui/transactions.yml"), 4);
+        MenuTemplate template = MenuTemplate.of(backedBy(file, "gui/transactions.yml"), 4);
 
         assertEquals("&8Bank &7» &fTransactions", template.title());
         assertEquals("lime_dye hide_attributes name:\"&aDeposit\"",
                 template.config().getConfigurationSection("entry").getString("items.deposit"));
         assertEquals(List.of("&7Required: &f%amount%", "&cYou have: &f%held%&7/&f%amount%"),
-                MenuTemplate.load(file.toFile(), load("gui/confirm-upgrade.yml"), 4).config()
+                MenuTemplate.of(backedBy(file, "gui/confirm-upgrade.yml"), 4).config()
                         .getConfigurationSection("cost-item").getStringList("lore-missing"));
         assertTrue(template.slots().isEmpty());
         assertTrue(template.contentSlots().isEmpty());
+    }
+
+    private static YamlConfiguration backedBy(Path file, String bundled) throws IOException {
+        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file.toFile());
+        yaml.setDefaults(load(bundled));
+        return yaml;
     }
 
     private static YamlConfiguration load(String path) throws IOException {

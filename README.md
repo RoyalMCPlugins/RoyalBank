@@ -86,6 +86,13 @@ plugins/RoyalBank/gui/confirm-upgrade.yml
 
 GUI files support configurable title, rows, filler item, item slots, materials, names, lore, actions, and sounds.
 
+A `config.yml` that is not valid YAML stops RoyalBank at startup, and `/bank reload` keeps the values from before
+and names the file and line. New settings from an update are added to `config.yml` with their comments at startup,
+after a backup (`config.yml.bak-<time>`); nothing is ever added under `levels`. A broken `messages.yml` or menu
+file runs on the default texts until it is fixed.
+
+`storage.type` is `SQLITE`, `MYSQL` or `MARIADB`; anything else is an error.
+
 ## Upgrade item requirements
 
 Preferred shorthand format:

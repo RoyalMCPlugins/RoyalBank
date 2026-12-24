@@ -3,33 +3,44 @@ package com.mystipixel.royalbank;
 import com.mystipixel.royalbank.command.BankCommand;
 import com.mystipixel.royalbank.service.BalanceRefresher;
 import com.mystipixel.royalbank.service.BankService;
-import com.mystipixel.royalbank.service.MainQueue;
 import com.mystipixel.royalbank.config.ConfigValidator;
 import com.mystipixel.royalbank.config.LevelManager;
 import com.mystipixel.royalbank.data.BankDatabase;
 import com.mystipixel.royalbank.gui.BankGui;
 import com.mystipixel.royalbank.gui.TextInput;
+import com.mystipixel.royalbank.hooks.EconGuardAuditSink;
 import com.mystipixel.royalbank.hooks.RoyalBankPlaceholderExpansion;
 import com.mystipixel.royalbank.hooks.VaultHook;
 import com.mystipixel.royalbank.message.MessageManager;
+import com.mystipixel.royalcommon.config.BadYamlException;
+import com.mystipixel.royalcommon.config.ConfigFile;
+import com.mystipixel.royalcommon.config.MissingKeys;
 import com.mystipixel.royalcommon.storage.DbExecutor;
+import com.mystipixel.royalcommon.storage.MainQueue;
+import com.mystipixel.royalcommon.util.Startup;
 import net.milkbowl.vault.economy.Economy;
 import org.bstats.bukkit.Metrics;
 import org.bstats.charts.SimplePie;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.server.ServiceRegisterEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 public final class RoyalBankPlugin extends JavaPlugin {
 
     // identifies the plugin, not the server, so it is fixed rather than configurable
     private static final int BSTATS_PLUGIN_ID = 31375;
-    private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(10);
+    // longer than storage.mysql.lock-wait-seconds, so a statement waiting for a row lock can still end by itself
+    private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(15);
+    private ConfigFile config;
     private VaultHook vaultHook;
     private BankDatabase database;
     private LevelManager levelManager;
@@ -46,8 +57,15 @@ public final class RoyalBankPlugin extends JavaPlugin {
 
     @Override
     public void onEnable() {
-        saveDefaultConfig();
-        saveDefaultGuiFiles();
+        this.config = ConfigFile.of(this, "config.yml").noDefaultsUnder("levels").build();
+        try {
+            config.load();
+            addNewSettings();
+        } catch (BadYamlException broken) {
+            // running on the shipped levels, caps and interest rates would be worse than not running
+            Startup.fail(this, "Could not start", broken);
+            return;
+        }
         this.messageManager = new MessageManager(this);
         this.vaultHook = new VaultHook(this);
 
@@ -61,7 +79,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
 
         this.database = new BankDatabase(this);
         if (!database.connect()) {
-            getLogger().severe("Could not open the RoyalBank SQLite database. Plugin will disable.");
+            getLogger().severe("Could not open the RoyalBank database. Plugin will disable.");
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -77,6 +95,34 @@ public final class RoyalBankPlugin extends JavaPlugin {
             // in case the provider registered before our listener was active
             getServer().getScheduler().runTaskLater(this, this::tryLateEnable, 100L);
         }
+    }
+
+    private void addNewSettings() throws BadYamlException {
+        try {
+            MissingKeys.Result added = MissingKeys.in(config).apply();
+            if (!added.keys().isEmpty()) {
+                getLogger().info("Added new settings to config.yml: " + String.join(", ", added.keys())
+                        + " (backup: " + added.backup().getName() + ").");
+            }
+        } catch (IOException exception) {
+            getLogger().warning("Could not add new settings to config.yml, so they use their defaults: " + exception.getMessage());
+        }
+    }
+
+    // Bukkit's own config falls back to the jar's defaults when the file does not parse, so it is never used
+    @Override
+    public FileConfiguration getConfig() {
+        return config.yaml();
+    }
+
+    @Override
+    public void reloadConfig() {
+        config.reload();
+    }
+
+    @Override
+    public void saveConfig() {
+        throw new UnsupportedOperationException("config.yml belongs to the server owner");
     }
 
     private void finishEnable() {
@@ -98,7 +144,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
         this.textInput = new TextInput(this, messageManager);
         getServer().getPluginManager().registerEvents(textInput, this);
         this.bankGui = new BankGui(this, bankService, textInput);
-        new ConfigValidator(this, levelManager).validate();
+        new ConfigValidator(this, levelManager, vaultHook).validate();
         pruneTransactionsIfEnabled();
 
         BankCommand bankCommand = new BankCommand(this, bankService, levelManager, bankGui);
@@ -193,39 +239,18 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
     }
 
-    private void saveDefaultGuiFiles() {
-        saveGuiResource("main.yml");
-        saveGuiResource("deposit.yml");
-        saveGuiResource("withdraw.yml");
-        saveGuiResource("transactions.yml");
-        saveGuiResource("confirm-upgrade.yml");
-    }
-
-    private void saveGuiResource(String fileName) {
-        java.io.File file = new java.io.File(getDataFolder(), "gui/" + fileName);
-        if (!file.exists()) {
-            saveResource("gui/" + fileName, false);
-        }
-    }
-
-    // EconGuardAuditSink is only loaded inside this guard, so RoyalBank runs without EconGuard
     private void setupAuditSink() {
         if (getServer().getPluginManager().getPlugin("EconGuard") == null) {
             return;
         }
-        try {
-            var sink = new com.mystipixel.royalbank.hooks.EconGuardAuditSink(getLogger());
-            if (!sink.isBound()) {
-                getLogger().warning("EconGuard is installed but has no record(...) bridge this RoyalBank version knows"
-                        + " (update EconGuard); using RoyalBank's built-in anti-abuse instead.");
-                return;
-            }
-            bankService.setAuditSink(sink);
-            getLogger().info("EconGuard detected; reporting bank activity to the central anti-abuse core.");
-        } catch (Throwable throwable) {
-            getLogger().warning("EconGuard present but its hook failed to load (" + throwable.getMessage()
-                    + "); using RoyalBank's built-in anti-abuse instead.");
+        EconGuardAuditSink sink = new EconGuardAuditSink(getLogger());
+        if (!sink.isBound()) {
+            getLogger().warning("EconGuard is installed but has no record(...) bridge this RoyalBank version knows"
+                    + " (update EconGuard); using RoyalBank's built-in anti-abuse instead.");
+            return;
         }
+        bankService.setAuditSink(sink);
+        getLogger().info("EconGuard detected; reporting bank activity to the central anti-abuse core.");
     }
 
     private void setupPlaceholders() {
@@ -246,20 +271,27 @@ public final class RoyalBankPlugin extends JavaPlugin {
         metrics.addCustomChart(new SimplePie("upgrade_unlock_enabled", () -> String.valueOf(getConfig().getDouble("settings.upgrade-unlock-combined-balance", 0.0) > 0.0)));
     }
 
-    /** False when config.yml had no valid levels, so the levels loaded before were kept (or none exist). */
-    public boolean reloadRoyalBank() {
-        reloadConfig();
-        messageManager.reload();
+    /**
+     * @param brokenFiles one line per file that did not parse; those kept what was loaded before
+     * @param levelsLoaded false when config.yml had no valid levels, so the levels loaded before were kept
+     */
+    public record ReloadResult(List<String> brokenFiles, boolean levelsLoaded) {
+    }
+
+    public ReloadResult reloadRoyalBank() {
+        List<String> broken = new ArrayList<>();
+        for (ConfigFile.Reload result : List.of(config.reload(), messageManager.reload())) {
+            if (!result.ok()) {
+                broken.add(result.problem());
+            }
+        }
         boolean levelsLoaded = levelManager.reload();
-        if (!levelsLoaded && levelManager.getLevels().isEmpty()) {
-            getLogger().severe("Reload failed: no valid RoyalBank levels are configured. Keeping plugin enabled, but bank actions may fail until config is fixed.");
-        }
         if (bankGui != null) {
-            bankGui.reload();
+            broken.addAll(bankGui.reload());
         }
-        new ConfigValidator(this, levelManager).validate();
+        new ConfigValidator(this, levelManager, vaultHook).validate();
         startBalanceRefresher();
-        return levelsLoaded;
+        return new ReloadResult(broken, levelsLoaded);
     }
 
     public BankDatabase getDatabase() {

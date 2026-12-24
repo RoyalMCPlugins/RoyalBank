@@ -27,6 +27,8 @@ settings:
   amount-limits:
     min-transaction: 0.01
     max-transaction: 1000000000000.0
+    # Decimals a balance keeps. Money moved to or from the purse is also rounded down to what the economy
+    # plugin keeps, so a whole-number currency never gains or loses the fraction.
     decimal-places: 2
   # Transfers at or above confirm-threshold need /bank transfer confirm within confirm-timeout-seconds.
   # 0 = never ask.
@@ -46,7 +48,7 @@ transactions:
   max-per-player: 100
   prune-on-startup: true
 
-# Storage backend. SQLITE (default, one server) or MYSQL. Several servers can share one MySQL database.
+# Storage backend. SQLITE (default, one server), MYSQL or MARIADB. Several servers can share one MySQL database.
 # Database work runs on its own thread, so a slow database never freezes the server.
 storage:
   type: SQLITE
@@ -64,6 +66,8 @@ storage:
     password: ""
     properties: "useSSL=false&allowPublicKeyRetrieval=true"
     pool-size: 10
+    # Seconds a bank action waits for an account row another server is changing.
+    lock-wait-seconds: 10
 
 # Anti-abuse: flags large bank transactions and fast balance growth (purse-to-purse transfers are not
 # visible here). Alerts go to the console, staff with royalbank.alerts, and an optional Discord webhook.

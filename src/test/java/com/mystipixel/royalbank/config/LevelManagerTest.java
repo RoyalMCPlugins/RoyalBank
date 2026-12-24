@@ -71,4 +71,22 @@ class LevelManagerTest {
         assertFalse(levels.isUpgradeDisabled(2));
         assertTrue(levels.getProblems().isEmpty());
     }
+
+    @Test
+    void anUnreadableMoneyCostDisablesTheUpgradeInsteadOfMakingItFree() {
+        level(1, List.of());
+        level(2, List.of());
+        level(3, List.of());
+        level(4, List.of());
+        config.set("levels.2.upgrade-cost.money", "5,000 coins");
+        config.set("levels.3.upgrade-cost.money", "2.5m");
+        config.set("levels.4.upgrade-cost.money", -5.0);
+
+        assertTrue(levels.reload());
+
+        assertTrue(levels.isUpgradeDisabled(2));
+        assertFalse(levels.isUpgradeDisabled(3));
+        assertEquals(2_500_000.0, levels.getLevel(3).orElseThrow().upgradeMoneyCost());
+        assertTrue(levels.isUpgradeDisabled(4));
+    }
 }

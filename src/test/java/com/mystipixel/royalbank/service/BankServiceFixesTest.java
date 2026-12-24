@@ -8,6 +8,7 @@ import com.mystipixel.royalbank.hooks.VaultHook;
 import com.mystipixel.royalbank.message.MessageManager;
 import com.mystipixel.royalbank.message.TestMessages;
 import net.milkbowl.vault.economy.Economy;
+import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -24,6 +25,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -52,6 +54,7 @@ class BankServiceFixesTest {
     private MessageManager messages;
     private BankDatabase database;
     private Economy economy;
+    private VaultHook vault;
     private LevelManager levels;
     private Player player;
     private final TestThreads threads = new TestThreads("Bank-Fixes-Test");
@@ -77,7 +80,7 @@ class BankServiceFixesTest {
         when(levels.getNextLevel(2)).thenReturn(Optional.empty());
         when(levels.getStartingLevel()).thenReturn(1);
         economy = mock(Economy.class);
-        VaultHook vault = mock(VaultHook.class);
+        vault = mock(VaultHook.class);
         when(vault.getEconomy()).thenReturn(economy);
         player = player("Steve");
         service = new BankService(plugin, database, levels, vault, messages, threads.db);
@@ -172,5 +175,25 @@ class BankServiceFixesTest {
         OperationResult full = run(service.transfer(player, (OfflinePlayer) bob, 100.0));
         assertEquals("transfer.recipient-full", full.key());
         assertFalse(messages.render(full).contains("$10.00"), messages.render(full));
+    }
+
+    // an economy without decimals: 0.5 would be moved as 0 or 1, burning or minting the difference
+    @Test
+    void amountsAreRoundedDownToWhatTheEconomyKeeps() {
+        assertTrue(database.saveAccount(new BankAccount(player.getUniqueId(), "Steve", 100.75, 1, 0L, true)));
+        when(vault.fractionalDigits()).thenReturn(OptionalInt.of(0));
+        when(economy.has(any(Player.class), anyDouble())).thenReturn(true);
+        EconomyResponse ok = new EconomyResponse(0, 0, EconomyResponse.ResponseType.SUCCESS, null);
+        when(economy.withdrawPlayer(any(Player.class), anyDouble())).thenReturn(ok);
+        when(economy.depositPlayer(any(Player.class), anyDouble())).thenReturn(ok);
+
+        assertEquals("amount.too-small", run(service.deposit(player, 0.5)).key());
+        assertEquals("amount.too-small", run(service.withdraw(player, 0.5)).key());
+        assertTrue(run(service.withdraw(player, 100.75)).success());
+        verify(economy).depositPlayer(player, 100.0);
+        assertEquals(0.75, database.getAccount(player.getUniqueId()).orElseThrow().balance(), 1e-9);
+        assertTrue(run(service.deposit(player, 10.9)).success());
+        verify(economy).withdrawPlayer(player, 10.0);
+        assertEquals(10.75, database.getAccount(player.getUniqueId()).orElseThrow().balance(), 1e-9);
     }
 }

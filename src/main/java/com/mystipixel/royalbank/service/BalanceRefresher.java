@@ -64,21 +64,11 @@ public final class BalanceRefresher {
         db.submit("reload changed bank accounts", () -> database.getAccounts(changed))
                 .whenCompleteAsync((rows, failure) -> {
                     if (failure != null) {
-                        retryNextPoll(changed);
+                        poller.retry(changed);
                         return;
                     }
                     rows.forEach(cache::refresh);
                 }, db.mainThread());
-    }
-
-    // the poller already counts these versions as seen; put back the cached ones so the next poll reports them again
-    private void retryNextPoll(Set<UUID> changed) {
-        for (UUID id : changed) {
-            cache.get(id).ifPresent(account -> {
-                poller.forget(id);
-                poller.seen(id, account.version());
-            });
-        }
     }
 
     /**
