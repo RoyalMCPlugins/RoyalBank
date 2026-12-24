@@ -16,8 +16,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class LevelManager {
+    private static final Pattern ECO_STYLE = Pattern.compile("([^\\s:]+:[^\\s:]+)\\s+(\\d+)");
+
     private final JavaPlugin plugin;
     // immutable snapshot swapped on reload, so async readers (PlaceholderAPI) never see a half-built map
     private volatile Map<Integer, BankLevel> levels = Collections.emptyMap();
@@ -207,9 +211,11 @@ public final class LevelManager {
     }
 
     private ItemRequirement parseNamespacedRequirement(String rawRequirement) {
-        String[] pieces = rawRequirement.trim().split(":");
+        // "ecoitems:some_item 16", the way eco configs write an amount
+        Matcher ecoStyle = ECO_STYLE.matcher(rawRequirement.trim());
+        String[] pieces = (ecoStyle.matches() ? ecoStyle.group(1) + ":" + ecoStyle.group(2) : rawRequirement.trim()).split(":");
         if (pieces.length != 3) {
-            problem("Invalid upgrade item with invalid namespace format. Use <namespace>:<id>:<amount>, got: " + rawRequirement);
+            problem("Invalid upgrade item with invalid namespace format. Use <namespace>:<id>:<amount> or <namespace>:<id> <amount>, got: " + rawRequirement);
             return null;
         }
 

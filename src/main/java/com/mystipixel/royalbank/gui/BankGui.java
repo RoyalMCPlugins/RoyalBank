@@ -276,17 +276,11 @@ public final class BankGui implements Listener {
         if (!requirePermission(player, menuId, "royalbank.deposit", "permission.deposit")) {
             return;
         }
-        double wallet = bankService.getWalletBalance(player);
-        Double amount = switch (amountArg.toLowerCase(Locale.ROOT)) {
-            case "all" -> wallet;
-            case "half" -> wallet / 2.0;
-            case "custom" -> null; // prompt below
-            default -> com.mystipixel.royalbank.util.Amounts.parse(plugin, amountArg);
-        };
         if ("custom".equalsIgnoreCase(amountArg)) {
             promptForAmount(player, menuId, PendingAmount.Kind.DEPOSIT);
             return;
         }
+        Double amount = bankService.amountOf(amountArg, bankService.getWalletBalance(player));
         if (amount == null) {
             plugin.getLogger().warning("Bank deposit effect had an invalid amount: " + amountArg);
             return;
@@ -298,18 +292,12 @@ public final class BankGui implements Listener {
         if (!requirePermission(player, menuId, "royalbank.withdraw", "permission.withdraw")) {
             return;
         }
-        double balance = bankService.getAccount(player).balance();
-        Double amount = switch (amountArg.toLowerCase(Locale.ROOT)) {
-            case "all" -> balance;
-            case "half" -> balance / 2.0;
-            case "twenty" -> balance * 0.20;
-            case "custom" -> null;
-            default -> com.mystipixel.royalbank.util.Amounts.parse(plugin, amountArg);
-        };
         if ("custom".equalsIgnoreCase(amountArg)) {
             promptForAmount(player, menuId, PendingAmount.Kind.WITHDRAW);
             return;
         }
+        String share = "twenty".equalsIgnoreCase(amountArg) ? "20%" : amountArg;
+        Double amount = bankService.amountOf(share, bankService.getAccount(player).balance());
         if (amount == null) {
             plugin.getLogger().warning("Bank withdraw effect had an invalid amount: " + amountArg);
             return;
@@ -361,7 +349,8 @@ public final class BankGui implements Listener {
             messages.send(player, "permission.withdraw");
             return;
         }
-        Double parsed = com.mystipixel.royalbank.util.Amounts.parse(plugin, message);
+        Double parsed = bankService.amountOf(message, kind == PendingAmount.Kind.DEPOSIT
+                ? bankService.getWalletBalance(player) : bankService.getAccount(player).balance());
         if (parsed == null) {
             messages.send(player, "custom-invalid-amount");
             openMain(player);
@@ -433,7 +422,7 @@ public final class BankGui implements Listener {
         map.put("twenty_balance", bankService.money(account.balance() * 0.20));
         map.put("account_level", String.valueOf(level.level()));
         map.put("account_name", level.name());
-        map.put("next_interest", bankService.money(bankService.nextInterest(account, level)));
+        map.put("next_interest", bankService.money(bankService.nextInterest(player, account, level)));
         map.put("interest_time", bankService.getInterestTimeRemaining(player));
         map.put("max_interest", bankService.money(level.maxInterest()));
         map.put("upgrade_unlock_balance", bankService.money(bankService.getUpgradeUnlockCombinedBalance()));

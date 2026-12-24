@@ -29,6 +29,23 @@ public interface RoyalBankAPI {
     /** Reset a player's account to a fresh starting account (new profile). Blocks. */
     void resetAccount(UUID playerId);
 
+    /** {@link #exportAccount} without blocking; completes on the main thread. */
+    default CompletableFuture<BankSnapshot> exportAccountAsync(UUID playerId) {
+        return CompletableFuture.completedFuture(exportAccount(playerId));
+    }
+
+    /** {@link #importAccount} without blocking; completes on the main thread, with false when it was not saved. */
+    default CompletableFuture<Boolean> importAccountAsync(UUID playerId, BankSnapshot snapshot) {
+        importAccount(playerId, snapshot);
+        return CompletableFuture.completedFuture(true);
+    }
+
+    /** From the player's purse to their own bank, with every check and message of /bank deposit. */
+    CompletableFuture<BankResult> depositToBank(Player player, double amount);
+
+    /** From the player's own bank to their purse, with every check and message of /bank withdraw. */
+    CompletableFuture<BankResult> withdrawFromBank(Player player, double amount);
+
     /** Blocks; {@link #getAccountBalanceAsync} does not. */
     double getAccountBalance(UUID accountId);
 

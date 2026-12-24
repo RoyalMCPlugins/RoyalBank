@@ -89,4 +89,16 @@ class LevelManagerTest {
         assertEquals(2_500_000.0, levels.getLevel(3).orElseThrow().upgradeMoneyCost());
         assertTrue(levels.isUpgradeDisabled(4));
     }
+
+    @Test
+    void ecoStyleItemLinesAreAccepted() {
+        level(1, List.of());
+        level(2, List.of("ecoarmor:set_young_helmet 2", "minecraft:diamond 16"));
+        assertTrue(levels.reload());
+        assertFalse(levels.isUpgradeDisabled(2));
+        List<ItemRequirement> items = levels.getLevel(2).orElseThrow().itemRequirements();
+        assertEquals("ecoarmor:set_young_helmet", items.get(0).customItemId());
+        assertEquals(2, items.get(0).amount());
+        assertEquals(16, items.get(1).amount());
+    }
 }

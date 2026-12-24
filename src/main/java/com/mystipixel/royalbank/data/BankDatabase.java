@@ -1,5 +1,6 @@
 package com.mystipixel.royalbank.data;
 
+import com.mystipixel.royalbank.service.Leaderboard;
 import com.mystipixel.royalcommon.storage.Database;
 import com.mystipixel.royalcommon.storage.DatabaseSettings;
 import com.mystipixel.royalcommon.storage.Dialect;
@@ -16,6 +17,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -145,6 +147,7 @@ public final class BankDatabase {
             this.dataSource = wrap.apply(pool.dataSource());
             this.db = new TxRunner(dataSource, TRANSACTION_ATTEMPTS);
             migrate();
+            createExtraTables();
             return true;
         } catch (SQLException | RuntimeException exception) {
             plugin.getLogger().severe("RoyalBank storage init failed: " + exception.getMessage());
@@ -286,6 +289,129 @@ public final class BankDatabase {
                         "CREATE INDEX IF NOT EXISTS idx_bank_transactions_uuid_created ON bank_transactions(uuid, created_at DESC)");
             }
         }
+    }
+
+    // Not part of the versioned schema: older builds ignore these tables, so going back to one stays possible.
+    private void createExtraTables() throws SQLException {
+        String id = mysql() ? "BIGINT PRIMARY KEY AUTO_INCREMENT" : "INTEGER PRIMARY KEY AUTOINCREMENT";
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_transfer_notices (id " + id
+                    + ", uuid VARCHAR(36) NOT NULL, sender VARCHAR(32) NOT NULL, amount DOUBLE NOT NULL,"
+                    + " created_at BIGINT NOT NULL" + (mysql() ? ", KEY idx_bank_transfer_notices_uuid (uuid)" : "") + ")");
+            if (!mysql()) {
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_bank_transfer_notices_uuid ON bank_transfer_notices(uuid)");
+            }
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_preferences (uuid VARCHAR(36) PRIMARY KEY,"
+                    + " accept_transfers INTEGER NOT NULL DEFAULT 1)");
+        }
+    }
+
+    /** A transfer the recipient has not been told about yet. */
+    public record Notice(String sender, double amount) {
+    }
+
+    public void addNotice(UUID recipient, Notice notice) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "INSERT INTO bank_transfer_notices (uuid, sender, amount, created_at) VALUES (?, ?, ?, ?)")) {
+            statement.setString(1, recipient.toString());
+            statement.setString(2, notice.sender());
+            statement.setDouble(3, notice.amount());
+            statement.setLong(4, Instant.now().getEpochSecond());
+            statement.executeUpdate();
+        }
+    }
+
+    /** The player's notices, oldest first, removed so they are shown once. */
+    public List<Notice> takeNotices(UUID player) throws SQLException {
+        return db.inTransaction(tx -> {
+            List<Notice> notices = new ArrayList<>();
+            long last = 0L;
+            try (PreparedStatement statement = tx.connection().prepareStatement(
+                    "SELECT id, sender, amount FROM bank_transfer_notices WHERE uuid = ? ORDER BY id")) {
+                statement.setString(1, player.toString());
+                try (ResultSet rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        last = rows.getLong("id");
+                        notices.add(new Notice(rows.getString("sender"), rows.getDouble("amount")));
+                    }
+                }
+            }
+            if (!notices.isEmpty()) {
+                try (PreparedStatement statement = tx.connection().prepareStatement(
+                        "DELETE FROM bank_transfer_notices WHERE uuid = ? AND id <= ?")) {
+                    statement.setString(1, player.toString());
+                    statement.setLong(2, last);
+                    statement.executeUpdate();
+                }
+            }
+            return notices;
+        });
+    }
+
+    public void pruneNotices(long olderThanEpochSecond) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("DELETE FROM bank_transfer_notices WHERE created_at < ?")) {
+            statement.setLong(1, olderThanEpochSecond);
+            statement.executeUpdate();
+        }
+    }
+
+    /** False when the player turned incoming transfers off. */
+    public boolean acceptsTransfers(UUID player) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT accept_transfers FROM bank_preferences WHERE uuid = ?")) {
+            statement.setString(1, player.toString());
+            try (ResultSet row = statement.executeQuery()) {
+                return !row.next() || row.getInt(1) != 0;
+            }
+        }
+    }
+
+    /** Flips the setting and returns the new value. */
+    public boolean toggleAcceptsTransfers(UUID player) throws SQLException {
+        boolean accept = !acceptsTransfers(player);
+        String upsert = mysql()
+                ? "INSERT INTO bank_preferences (uuid, accept_transfers) VALUES (?, ?)"
+                + " ON DUPLICATE KEY UPDATE accept_transfers = VALUES(accept_transfers)"
+                : "INSERT INTO bank_preferences (uuid, accept_transfers) VALUES (?, ?)"
+                + " ON CONFLICT(uuid) DO UPDATE SET accept_transfers = excluded.accept_transfers";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(upsert)) {
+            statement.setString(1, player.toString());
+            statement.setInt(2, accept ? 1 : 0);
+            statement.executeUpdate();
+        }
+        return accept;
+    }
+
+    /**
+     * The richest personal accounts. Shared (coop) accounts live in the same table and are told apart by their
+     * depositors and transaction types.
+     */
+    public List<Leaderboard.Entry> richest(int limit) throws SQLException {
+        // the shared-account checks run on a few more rows than needed instead of on every account
+        String sql = "SELECT uuid, username, balance FROM (SELECT uuid, username, balance FROM player_banks"
+                + " WHERE balance > 0 ORDER BY balance DESC, uuid LIMIT ?) b"
+                + " WHERE NOT EXISTS (SELECT 1 FROM coop_contributions c WHERE c.account_id = b.uuid)"
+                + " AND NOT EXISTS (SELECT 1 FROM shared_banks s WHERE s.id = b.uuid)"
+                + " AND NOT EXISTS (SELECT 1 FROM bank_transactions t WHERE t.uuid = b.uuid AND t.type LIKE 'COOP%')"
+                + " ORDER BY balance DESC, uuid LIMIT ?";
+        List<Leaderboard.Entry> entries = new ArrayList<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, limit * 2 + 50);
+            statement.setInt(2, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    entries.add(new Leaderboard.Entry(UUID.fromString(rows.getString("uuid")), rows.getString("username"),
+                            rows.getDouble("balance")));
+                }
+            }
+        }
+        return entries;
     }
 
     // player_banks files from older builds; MySQL tables were always created with bonus_claimed
@@ -644,17 +770,28 @@ public final class BankDatabase {
         statement.setString(2, type);
         statement.setDouble(3, amount);
         statement.setDouble(4, balanceAfter);
-        statement.setLong(5, java.time.Instant.now().getEpochSecond());
+        statement.setLong(5, Instant.now().getEpochSecond());
         statement.setString(6, note == null ? "" : note);
     }
 
     public List<BankTransaction> getRecentTransactions(UUID uuid, int limit) {
-        String sql = "SELECT id, type, amount, balance_after, created_at, note FROM bank_transactions WHERE uuid = ? ORDER BY created_at DESC, id DESC LIMIT ?";
+        return getRecentTransactions(uuid, null, limit, 0);
+    }
+
+    /** Newest first. type: a stored type id such as DEPOSIT, or null for all. */
+    public List<BankTransaction> getRecentTransactions(UUID uuid, String type, int limit, int offset) {
+        String sql = "SELECT id, type, amount, balance_after, created_at, note FROM bank_transactions WHERE uuid = ?"
+                + (type == null ? "" : " AND type = ?") + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?";
         List<BankTransaction> transactions = new ArrayList<>();
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, uuid.toString());
-            statement.setInt(2, Math.max(1, limit));
+            int parameter = 1;
+            statement.setString(parameter++, uuid.toString());
+            if (type != null) {
+                statement.setString(parameter++, type);
+            }
+            statement.setInt(parameter++, Math.max(1, limit));
+            statement.setInt(parameter, Math.max(0, offset));
             try (ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) {
                     transactions.add(new BankTransaction(
