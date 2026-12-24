@@ -5,6 +5,8 @@ import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.ChatColor;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +36,18 @@ public final class Text {
             out.add(item(line));
         }
         return out;
+    }
+
+    /** 1.5k, 12.35m, 3b; rounded down so it never shows more than there is. */
+    public static String shortMoney(double amount, String symbol) {
+        String[] units = {"", "k", "m", "b", "t"};
+        int unit = 0;
+        double value = amount;
+        while (Math.abs(value) >= 1000.0 && unit < units.length - 1) {
+            value /= 1000.0;
+            unit++;
+        }
+        return symbol + BigDecimal.valueOf(value).setScale(2, RoundingMode.DOWN).stripTrailingZeros().toPlainString() + units[unit];
     }
 
     public static String money(double amount, String symbol) {

@@ -1,6 +1,7 @@
 package com.mystipixel.royalbank.service;
 
 import com.mystipixel.royalcommon.storage.DbExecutor;
+import com.mystipixel.royalcommon.storage.MainQueue;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
@@ -11,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 // A server's database thread plus its main thread, which is whichever test thread calls run() or settle().
 public final class TestThreads {
 
-    public final MainQueue main = new MainQueue(task -> { });
+    public final MainQueue main = new MainQueue(task -> { }, Logger.getLogger("TestThreads"));
     public final DbExecutor db;
 
     public TestThreads(String name) {

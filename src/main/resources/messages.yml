@@ -2,6 +2,12 @@ prefix: "&6&lRoyalBank &8» &r"
 no-permission: "&cYou do not have permission to do that."
 player-only: "Only players can use player bank commands. Use /bank admin for staff tools."
 reload-success: "&aRoyalBank reloaded. Loaded levels: {levels}"
+# One line per config problem found by /bank reload (sent to players; the console has them in the log).
+reload-problem: "&e{problem}"
+# /bank reload: a file with a YAML mistake is not loaded. {problem} names the file and the line.
+reload-broken-file: "&cNot reloaded: {problem}. The values from before stay in use until it is fixed."
+# /bank reload found no valid levels in config.yml and kept the ones already loaded.
+reload-kept-levels: "&cRoyalBank reloaded, but config.yml has no valid levels, so the old levels {levels} were kept."
 unknown-command: "&cUnknown subcommand. Use /bank, /bank deposit, /bank withdraw, /bank upgrade, /bank interest, /bank info, or /bank admin."
 # Shown when a player starts a bank action while their last one is still being saved.
 general:
@@ -25,8 +31,11 @@ permission:
   withdraw: "&cYou do not have permission to withdraw."
   transfer: "&cYou do not have permission to transfer money."
   upgrade: "&cYou do not have permission to upgrade your bank."
+  top: "&cYou do not have permission to see the richest banks."
   admin: "&cYou do not have permission to use RoyalBank admin commands."
 admin:
+  # /bank admin balance when the player's account could not be read.
+  account-unavailable: "&cCould not read {player}'s bank account right now. Check the console."
   usage-header: "&eRoyalBank Admin Commands:"
   usage-lines:
     - "&7/bank admin balance <player>"
@@ -34,8 +43,8 @@ admin:
     - "&7/bank admin addbalance <player> <amount>"
     - "&7/bank admin removebalance <player> <amount>"
     - "&7/bank admin setlevel <player> <level>"
-    - "&7/bank admin reset <player>"
-    - "&7/bank admin transactions <player>"
+    - "&7/bank admin reset <player> [confirm]"
+    - "&7/bank admin transactions <player> [page] [type]"
     - "&7/bank admin backup"
     - "&7/bank admin flags [clear]"
   usage:
@@ -53,6 +62,7 @@ admin:
   transactions-header: "&eRecent transactions for {player}:"
   # {type} is the stored type id, e.g. DEPOSIT, TRANSFER_OUT, ADMIN_SET.
   transactions-line: "&7#{id} &f{type} &e{amount} &7after &f{balance_after} &8- &7{note}"
+  transactions-more: "&7More: &f{command}"
   backup-missing-db: "&cDatabase file does not exist yet."
   backup-folder-failed: "&cCould not create backup folder."
   backup-success: "&aCreated database backup: &f{path}"
@@ -62,6 +72,8 @@ admin:
   flags-empty: "&aNo anti-abuse flags. All clear."
   flags-header: "&eAnti-abuse flags ({count}): &7clear with /bank admin flags clear"
   flags-line: "&c• &e{player} &7- {reason} &8({minutes}m ago)"
+  # /bank admin reset asks players (not the console) to repeat the command with "confirm".
+  reset-confirm: "&eThis empties {player}'s bank (&f{balance}&e) and resets its level. Type &f/bank admin reset {player} confirm"
   # Results of the admin balance, level and reset commands.
   result:
     invalid-amount: "&cInvalid balance amount."
@@ -85,7 +97,7 @@ amount:
   invalid: "&cThat is not a safe valid number. Minimum: {minimum}. &7Tip: use k/m/b/t, e.g. &f5m&7 = 5,000,000."
 
 deposit:
-  usage: "&cUsage: /bank deposit <amount>"
+  usage: "&cUsage: /bank deposit <amount|all|half|25%>"
   bank-full: "&cYour bank is already full. Upgrade it to store more money."
   not-enough-money: "&cYou do not have enough money to deposit that amount."
   # {reason} is the economy plugin's error text.
@@ -96,7 +108,7 @@ deposit:
   success-bonus: "&aDeposited {amount} &aand received a first deposit bonus of &e{bonus}&a!"
 
 withdraw:
-  usage: "&cUsage: /bank withdraw <amount>"
+  usage: "&cUsage: /bank withdraw <amount|all|half|25%>"
   not-enough-money: "&cYour bank does not have that much money."
   failed: "&cWithdraw failed: {reason}"
   reverted: "&cWithdrawal could not be saved and was reverted; please try again."
@@ -111,9 +123,20 @@ transfer:
   # {player} in recipient-playtime when the recipient's name is not known.
   unknown-recipient: "That player"
   not-enough-money: "&cYour bank does not have that much money to transfer."
-  recipient-full: "&c{player}'s bank cannot hold that much - they only have {space} of space."
+  # {space} (the recipient's free bank space) is also available, but it reveals their balance.
+  recipient-full: "&c{player}'s bank cannot hold that much right now."
   not-saved: "&cThe transfer could not be saved; no money was moved. Please try again."
   success: "&aTransferred {amount} &ato {player}&a's bank."
+  # Sent to the recipient when they are online. Placeholders: {player} (sender), {amount}, {balance}.
+  received: "&a{player} &atransferred {amount} &ato your bank."
+  # Shown at the next join for transfers received while offline (settings.transfer.notify-offline).
+  away-header: "&eWhile you were away you received &f{total} &ein {count} bank transfer(s):"
+  away-line: "&7- &f{amount} &7from &f{player}"
+  away-more: "&7... and {count} more. See /bank for your history."
+  # /bank transfer toggle turns incoming transfers off and on for that player.
+  accepting: "&aOther players can transfer money to your bank again."
+  declining: "&eOther players can no longer transfer money to your bank. Use &f/bank transfer toggle &eto allow it."
+  recipient-declines: "&c{player} does not accept bank transfers."
   # Transfers at or above settings.transfer.confirm-threshold ask for /bank transfer confirm.
   confirm-large: "&eLarge transfer: &f{amount} &eto &f{player}&e."
   confirm-hint: "&7Type &f/bank transfer confirm &7within {seconds}s to send, or &f/bank transfer cancel&7."
@@ -124,6 +147,8 @@ transfer:
 
 upgrade:
   max-level: "&eYour bank is already at the maximum level."
+  # The upgrade-cost.items of the next level could not be read, so staff must fix config.yml first.
+  unavailable: "&cThis upgrade is unavailable right now. Please tell staff."
   locked: "&cBank upgrades unlock once your purse and bank have at least {required} &ccombined."
   not-enough-money: "&cYou need {cost} &cto upgrade."
   missing-items: "&cMissing upgrade items: &f{items}"
@@ -132,7 +157,17 @@ upgrade:
   needs-staff: "&cUpgrade could not be saved and your payment needs staff attention. Please contact an admin."
   success: "&aYour bank was upgraded to &e{level_name}&a!"
 
+# /bank top, when leaderboard.enabled is true in config.yml.
+top:
+  header: "&eRichest banks &7(page {page}/{pages})"
+  # {balance} and {balance_short} (12.3m) are both available.
+  line: "&6#{rank} &f{player} &7- &e{balance}"
+  own-rank: "&7You are &f#{rank}&7."
+  empty: "&eNobody is on the list yet. It is updated every few minutes."
+
 interest:
+  # Another plugin stopped this claim.
+  blocked: "&cYou can't claim interest right now."
   disabled: "&cManual interest claiming is disabled."
   cooldown: "&eYou can claim interest again in {time}."
   nothing-earned: "&eNo interest was earned because your bank balance is empty."
@@ -150,6 +185,8 @@ interest:
 # Errors returned to plugins that run a shared bank through the RoyalBank API (e.g. RoyalSkyblock coop
 # banks). Errors not listed here use the deposit/withdraw/upgrade keys above.
 account:
+  # The bank account could not be read (database down or slow). Nothing was changed.
+  unavailable: "&cYour bank is unavailable right now. Please try again in a moment."
   deposit:
     bank-full: "&cThe bank is full. Upgrade it to store more."
     not-enough-money: "&cYou don't have enough money to deposit that."
@@ -185,6 +222,8 @@ info:
 format:
   # %royalbank_interest_time% and the menus' %interest_time% when interest can be claimed.
   ready-now: "Ready now"
+  # Same place, when the money has not been in the bank for a full period: the first claim only starts it.
+  not-earning-yet: "After the next claim"
   duration-hours: "{hours}h {minutes}m"
   duration-minutes: "{minutes}m"
   # Upgrade item costs, e.g. "64x Gold Block, 1x Palatial Bank Core".
@@ -192,6 +231,8 @@ format:
   item-separator: ", "
   item-have: "{item} (have {count})"
   no-items: "None"
+  # Item cost of a level whose upgrade-cost.items could not be read.
+  upgrade-unavailable: "&cUnavailable (config error)"
 
 # Staff alerts (royalbank.alerts permission), also written to the console and the Discord webhook.
 # {action} is the audit action id, e.g. deposited, withdrew, transfer-sent, interest.
@@ -224,6 +265,8 @@ notes:
   interest-to-purse: "Daily interest to purse"
   # The interest could not be paid to the purse, so the claim was undone.
   interest-reverted: "Daily interest to purse not paid"
+  # Wraps every admin note below. {staff} is who ran the command.
+  admin-by: "{note} by {staff}"
   admin-set-balance: "Admin set balance"
   admin-set-balance-capped: "Admin set balance (capped at level max, discarded {discarded})"
   admin-add-balance: "Admin added balance"

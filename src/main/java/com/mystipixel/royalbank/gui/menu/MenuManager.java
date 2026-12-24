@@ -1,14 +1,12 @@
 package com.mystipixel.royalbank.gui.menu;
 
-import org.bukkit.configuration.file.YamlConfiguration;
+import com.mystipixel.royalbank.config.TextFile;
+import com.mystipixel.royalcommon.config.ConfigFile;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Loads (and, on first run, writes out) the bank's {@code gui/*.yml} menu templates. Reloadable. */
@@ -23,36 +21,29 @@ public final class MenuManager {
 
     private static final String[] MENUS = {MAIN, DEPOSIT, WITHDRAW, TRANSACTIONS, CONFIRM_UPGRADE};
 
-    private final JavaPlugin plugin;
+    private final Map<String, TextFile> files = new LinkedHashMap<>();
     private final Map<String, MenuTemplate> byId = new LinkedHashMap<>();
 
     public MenuManager(JavaPlugin plugin) {
-        this.plugin = plugin;
-        reload();
-    }
-
-    public void reload() {
-        byId.clear();
         for (String id : MENUS) {
-            byId.put(id, load(id + ".yml"));
+            TextFile file = new TextFile(plugin, "gui/" + id + ".yml");
+            files.put(id, file);
+            byId.put(id, MenuTemplate.of(file.yaml(), 4));
         }
     }
 
-    private MenuTemplate load(String fileName) {
-        File file = new File(plugin.getDataFolder(), "gui/" + fileName);
-        if (!file.exists()) {
-            plugin.saveResource("gui/" + fileName, false);
-        }
-        return MenuTemplate.load(file, bundled("gui/" + fileName), 4);
-    }
-
-    private YamlConfiguration bundled(String path) {
-        try (InputStream in = plugin.getResource(path)) {
-            return in == null ? null : YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8));
-        } catch (IOException exception) {
-            plugin.getLogger().warning("Could not read the bundled " + path + ": " + exception.getMessage());
-            return null;
-        }
+    /** Menus whose file does not parse keep their old layout; returns one line about each. */
+    public List<String> reload() {
+        List<String> problems = new ArrayList<>();
+        files.forEach((id, file) -> {
+            ConfigFile.Reload result = file.reload();
+            if (result.ok()) {
+                byId.put(id, MenuTemplate.of(file.yaml(), 4));
+            } else {
+                problems.add(result.problem());
+            }
+        });
+        return problems;
     }
 
     public MenuTemplate get(String id) {

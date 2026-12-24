@@ -8,6 +8,7 @@ import com.mystipixel.royalbank.message.MessageManager;
 import com.mystipixel.royalbank.security.AbuseMonitor;
 import com.mystipixel.royalbank.service.BalanceRefresher;
 import com.mystipixel.royalbank.service.BankService;
+import com.mystipixel.royalbank.service.Leaderboard;
 import com.mystipixel.royalbank.service.OperationResult;
 import com.mystipixel.royalbank.util.Amounts;
 import org.bukkit.Bukkit;
@@ -36,10 +37,13 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class BankCommand implements CommandExecutor, TabCompleter {
     private static final DateTimeFormatter BACKUP_TIME = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneId.systemDefault());
 
+    private static final int PAGE_SIZE = 10;
+
     private final RoyalBankPlugin plugin;
     private final BankService bankService;
     private final LevelManager levelManager;
     private final BankGui bankGui;
+    private final Leaderboard leaderboard;
     private final MessageManager messages;
 
     // keyed by sender; expired entries are ignored
@@ -49,11 +53,13 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
     private record PendingTransfer(UUID recipient, double amount, long createdAt) {
     }
 
-    public BankCommand(RoyalBankPlugin plugin, BankService bankService, LevelManager levelManager, BankGui bankGui) {
+    public BankCommand(RoyalBankPlugin plugin, BankService bankService, LevelManager levelManager, BankGui bankGui,
+                       Leaderboard leaderboard) {
         this.plugin = plugin;
         this.bankService = bankService;
         this.levelManager = levelManager;
         this.bankGui = bankGui;
+        this.leaderboard = leaderboard;
         this.messages = plugin.getMessageManager();
     }
 
@@ -93,6 +99,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             case "deposit" -> handleDeposit(player, args);
             case "withdraw" -> handleWithdraw(player, args);
             case "transfer" -> handleTransfer(player, args);
+            case "top" -> handleTop(player, args);
             case "upgrade" -> handleUpgrade(player);
             case "interest" -> handleInterest(player);
             case "info" -> withFreshAccount(player, () -> messages.sendEach(player, bankService.describeNextUpgrade(player)));
@@ -107,7 +114,8 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (refresher == null) {
             bankService.ensureLoaded(player, show);
         } else {
-            refresher.refresh(player, show);
+            // the refresh only re-reads rows already stored; an account that never loaded is loaded here
+            refresher.refresh(player, () -> bankService.ensureLoaded(player, show));
         }
     }
 
@@ -116,8 +124,21 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             messages.send(sender, "permission.admin");
             return true;
         }
-        plugin.reloadRoyalBank();
-        messages.send(sender, "reload-success", "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        RoyalBankPlugin.ReloadResult result = plugin.reloadRoyalBank();
+        for (String problem : result.brokenFiles()) {
+            messages.send(sender, "reload-broken-file", "problem", problem);
+        }
+        if (!result.levelsLoaded()) {
+            messages.send(sender, "reload-kept-levels", "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        } else if (result.brokenFiles().isEmpty()) {
+            messages.send(sender, "reload-success", "levels", String.valueOf(levelManager.getOrderedLevelNumbers()));
+        }
+        // the console already has these in the log
+        if (sender instanceof Player) {
+            for (String problem : levelManager.getProblems()) {
+                messages.send(sender, "reload-problem", "problem", problem);
+            }
+        }
         return true;
     }
 
@@ -152,7 +173,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             messages.send(player, "permission.deposit");
             return;
         }
-        Double amount = parseAmount(player, args, "deposit.usage");
+        Double amount = parseAmount(player, args, "deposit.usage", bankService.getWalletBalance(player));
         if (amount == null) {
             return;
         }
@@ -164,15 +185,47 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             messages.send(player, "permission.withdraw");
             return;
         }
-        Double amount = parseAmount(player, args, "withdraw.usage");
-        if (amount == null) {
+        // "all" and "half" need the stored balance
+        withFreshAccount(player, () -> {
+            Double amount = parseAmount(player, args, "withdraw.usage", bankService.getAccount(player).balance());
+            if (amount != null) {
+                reply(player, bankService.withdraw(player, amount));
+            }
+        });
+    }
+
+    private void handleTop(Player player, String[] args) {
+        if (!leaderboard.isEnabled()) {
+            messages.send(player, "unknown-command");
             return;
         }
-        reply(player, bankService.withdraw(player, amount));
+        if (!player.hasPermission("royalbank.top")) {
+            messages.send(player, "permission.top");
+            return;
+        }
+        List<Leaderboard.Entry> entries = leaderboard.entries();
+        if (entries.isEmpty()) {
+            messages.send(player, "top.empty");
+            return;
+        }
+        int pages = (entries.size() + PAGE_SIZE - 1) / PAGE_SIZE;
+        int page = Math.min(pages, args.length < 2 ? 1 : pageNumber(args[1]));
+        messages.send(player, "top.header", "page", String.valueOf(page), "pages", String.valueOf(pages));
+        for (int i = (page - 1) * PAGE_SIZE; i < Math.min(entries.size(), page * PAGE_SIZE); i++) {
+            Leaderboard.Entry entry = entries.get(i);
+            messages.send(player, "top.line", "rank", String.valueOf(i + 1), "player", entry.username(),
+                    "balance", bankService.money(entry.balance()), "balance_short", bankService.shortMoney(entry.balance()));
+        }
+        leaderboard.rank(player.getUniqueId()).ifPresent(rank -> messages.send(player, "top.own-rank", "rank", String.valueOf(rank)));
+    }
+
+    // 1 for anything that is not a page number
+    private static int pageNumber(String text) {
+        return text.matches("[1-9]\\d{0,5}") ? Integer.parseInt(text) : 1;
     }
 
     private void handleInterest(Player player) {
-        reply(player, bankService.claimInterest(player, true));
+        withFreshAccount(player, () -> reply(player, bankService.claimInterest(player, true)));
     }
 
     private void handleTransfer(Player player, String[] args) {
@@ -182,6 +235,10 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length == 2 && args[1].equalsIgnoreCase("confirm")) {
             confirmTransfer(player);
+            return;
+        }
+        if (args.length == 2 && args[1].equalsIgnoreCase("toggle")) {
+            reply(player, bankService.toggleTransfers(player));
             return;
         }
         if (args.length == 2 && args[1].equalsIgnoreCase("cancel")) {
@@ -259,10 +316,16 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (target == null) {
             return;
         }
-        bankService.adminAccount(target).thenAccept(account -> messages.send(sender, "admin.balance-line",
-                "player", String.valueOf(account.username()),
-                "balance", bankService.money(account.balance()),
-                "level", String.valueOf(account.level())));
+        bankService.adminAccount(target).whenComplete((account, failure) -> {
+            if (failure != null) {
+                messages.send(sender, "admin.account-unavailable", "player", String.valueOf(target.getName()));
+                return;
+            }
+            messages.send(sender, "admin.balance-line",
+                    "player", String.valueOf(account.username()),
+                    "balance", bankService.money(account.balance()),
+                    "level", String.valueOf(account.level()));
+        });
     }
 
     private void handleAdminSetBalance(CommandSender sender, String[] args) {
@@ -274,7 +337,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (amount == null) {
             return;
         }
-        reply(sender, bankService.setBalance(target, amount));
+        reply(sender, bankService.setBalance(target, amount, sender.getName()));
     }
 
     private void handleAdminAddBalance(CommandSender sender, String[] args) {
@@ -286,7 +349,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (amount == null) {
             return;
         }
-        reply(sender, bankService.addBalance(target, amount));
+        reply(sender, bankService.addBalance(target, amount, sender.getName()));
     }
 
     private void handleAdminRemoveBalance(CommandSender sender, String[] args) {
@@ -298,7 +361,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (amount == null) {
             return;
         }
-        reply(sender, bankService.removeBalance(target, amount));
+        reply(sender, bankService.removeBalance(target, amount, sender.getName()));
     }
 
     private void handleAdminSetLevel(CommandSender sender, String[] args) {
@@ -311,7 +374,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             return;
         }
         try {
-            reply(sender, bankService.setLevel(target, Integer.parseInt(args[3])));
+            reply(sender, bankService.setLevel(target, Integer.parseInt(args[3]), sender.getName()));
         } catch (NumberFormatException exception) {
             messages.send(sender, "admin.level-number");
         }
@@ -322,7 +385,15 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (target == null) {
             return;
         }
-        reply(sender, bankService.resetAccount(target));
+        // the console and command blocks run it at once, as scripts expect
+        if (sender instanceof Player && (args.length < 4 || !args[3].equalsIgnoreCase("confirm"))) {
+            bankService.adminAccount(target).whenComplete((account, failure) -> messages.send(sender,
+                    failure == null ? "admin.reset-confirm" : "admin.account-unavailable",
+                    "player", String.valueOf(target.getName()),
+                    "balance", failure == null ? bankService.money(account.balance()) : ""));
+            return;
+        }
+        reply(sender, bankService.resetAccount(target, sender.getName()));
     }
 
     private void handleAdminTransactions(CommandSender sender, String[] args) {
@@ -330,8 +401,27 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         if (target == null) {
             return;
         }
-        bankService.getRecentTransactions(target.getUniqueId(), 10)
-                .thenAccept(transactions -> sendTransactions(sender, target, transactions));
+        // [page] and [type] in either order
+        int page = 1;
+        String type = null;
+        for (String arg : Arrays.asList(args).subList(3, args.length)) {
+            if (Character.isDigit(arg.charAt(0))) {
+                page = pageNumber(arg);
+            } else {
+                type = arg.toUpperCase(Locale.ROOT);
+            }
+        }
+        int shown = page;
+        String filter = type;
+        // one row more than a page, to know whether there is a next one
+        bankService.getRecentTransactions(target.getUniqueId(), type, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)
+                .thenAccept(rows -> {
+                    sendTransactions(sender, target, rows.subList(0, Math.min(PAGE_SIZE, rows.size())));
+                    if (rows.size() > PAGE_SIZE) {
+                        messages.send(sender, "admin.transactions-more", "command", "/bank admin transactions " + args[2]
+                                + " " + (shown + 1) + (filter == null ? "" : " " + filter));
+                    }
+                });
     }
 
     private void sendTransactions(CommandSender sender, OfflinePlayer target, List<BankTransaction> transactions) {
@@ -453,12 +543,12 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
     private record Lookup(OfflinePlayer player, boolean pending) {
     }
 
-    private Double parseAmount(Player player, String[] args, String usageKey) {
+    private Double parseAmount(Player player, String[] args, String usageKey, double available) {
         if (args.length < 2) {
             messages.send(player, usageKey);
             return null;
         }
-        Double amount = Amounts.parse(plugin, args[1]);
+        Double amount = bankService.amountOf(args[1], available);
         if (amount == null) {
             sendInvalidAmount(player);
         }
@@ -491,6 +581,9 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
             List<String> options = new ArrayList<>(Arrays.asList("balance", "deposit", "withdraw", "transfer", "upgrade", "interest", "info"));
+            if (leaderboard.isEnabled() && sender.hasPermission("royalbank.top")) {
+                options.add("top");
+            }
             if (sender.hasPermission("royalbank.admin")) {
                 options.add("reload");
                 options.add("admin");
@@ -504,7 +597,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             return filter(Collections.singletonList("clear"), args[2]);
         }
         if (args.length == 2 && (args[0].equalsIgnoreCase("deposit") || args[0].equalsIgnoreCase("withdraw"))) {
-            return filter(Arrays.asList("1000", "100000", "1m", "10m", "100m"), args[1]);
+            return filter(Arrays.asList("all", "half", "1000", "100000", "1m", "10m", "100m"), args[1]);
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("transfer")) {
             List<String> options = new ArrayList<>(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList());
@@ -512,10 +605,14 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
                 options.add("confirm");
                 options.add("cancel");
             }
+            options.add("toggle");
             return filter(options, args[1]);
         }
         if (args.length == 3 && args[0].equalsIgnoreCase("transfer")) {
             return filter(Arrays.asList("1000", "100000", "1m", "10m", "100m"), args[2]);
+        }
+        if (args.length == 4 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("reset") && sender.hasPermission("royalbank.admin")) {
+            return filter(Collections.singletonList("confirm"), args[3]);
         }
         if (args.length == 4 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("setlevel")) {
             return filter(levelManager.getOrderedLevelNumbers().stream().map(String::valueOf).toList(), args[3]);

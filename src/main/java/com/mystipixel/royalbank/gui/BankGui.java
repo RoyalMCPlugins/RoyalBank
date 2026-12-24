@@ -27,6 +27,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -42,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 // Effects dispatched here: open_menu, deposit, withdraw, upgrade, confirm_upgrade, claim_interest,
@@ -64,8 +66,9 @@ public final class BankGui implements Listener {
         this.textInput = textInput;
     }
 
-    public void reload() {
-        menus.reload();
+    /** One line per menu file that did not parse and kept its old layout. */
+    public List<String> reload() {
+        return menus.reload();
     }
 
     public void openMain(Player player) {
@@ -225,6 +228,27 @@ public final class BankGui implements Listener {
         }
     }
 
+    // A drag that ends on menu slots would leave the items in a menu that is thrown away on close.
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInventoryDrag(InventoryDragEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        if (!(top.getHolder() instanceof BankHolder)) {
+            return;
+        }
+        if (touchesTop(event.getRawSlots(), top.getSize())) {
+            event.setCancelled(true);
+        }
+    }
+
+    static boolean touchesTop(Set<Integer> rawSlots, int topSize) {
+        for (int raw : rawSlots) {
+            if (raw >= 0 && raw < topSize) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void dispatch(Player player, String menuId, MenuEffect effect) {
         switch (effect.id().toLowerCase(Locale.ROOT)) {
             case "open_menu" -> open(player, effect.argString("menu", MenuManager.MAIN));
@@ -252,17 +276,11 @@ public final class BankGui implements Listener {
         if (!requirePermission(player, menuId, "royalbank.deposit", "permission.deposit")) {
             return;
         }
-        double wallet = bankService.getWalletBalance(player);
-        Double amount = switch (amountArg.toLowerCase(Locale.ROOT)) {
-            case "all" -> wallet;
-            case "half" -> wallet / 2.0;
-            case "custom" -> null; // prompt below
-            default -> com.mystipixel.royalbank.util.Amounts.parse(plugin, amountArg);
-        };
         if ("custom".equalsIgnoreCase(amountArg)) {
             promptForAmount(player, menuId, PendingAmount.Kind.DEPOSIT);
             return;
         }
+        Double amount = bankService.amountOf(amountArg, bankService.getWalletBalance(player));
         if (amount == null) {
             plugin.getLogger().warning("Bank deposit effect had an invalid amount: " + amountArg);
             return;
@@ -274,18 +292,12 @@ public final class BankGui implements Listener {
         if (!requirePermission(player, menuId, "royalbank.withdraw", "permission.withdraw")) {
             return;
         }
-        double balance = bankService.getAccount(player).balance();
-        Double amount = switch (amountArg.toLowerCase(Locale.ROOT)) {
-            case "all" -> balance;
-            case "half" -> balance / 2.0;
-            case "twenty" -> balance * 0.20;
-            case "custom" -> null;
-            default -> com.mystipixel.royalbank.util.Amounts.parse(plugin, amountArg);
-        };
         if ("custom".equalsIgnoreCase(amountArg)) {
             promptForAmount(player, menuId, PendingAmount.Kind.WITHDRAW);
             return;
         }
+        String share = "twenty".equalsIgnoreCase(amountArg) ? "20%" : amountArg;
+        Double amount = bankService.amountOf(share, bankService.getAccount(player).balance());
         if (amount == null) {
             plugin.getLogger().warning("Bank withdraw effect had an invalid amount: " + amountArg);
             return;
@@ -337,7 +349,8 @@ public final class BankGui implements Listener {
             messages.send(player, "permission.withdraw");
             return;
         }
-        Double parsed = com.mystipixel.royalbank.util.Amounts.parse(plugin, message);
+        Double parsed = bankService.amountOf(message, kind == PendingAmount.Kind.DEPOSIT
+                ? bankService.getWalletBalance(player) : bankService.getAccount(player).balance());
         if (parsed == null) {
             messages.send(player, "custom-invalid-amount");
             openMain(player);
@@ -409,7 +422,7 @@ public final class BankGui implements Listener {
         map.put("twenty_balance", bankService.money(account.balance() * 0.20));
         map.put("account_level", String.valueOf(level.level()));
         map.put("account_name", level.name());
-        map.put("next_interest", bankService.money(bankService.nextInterest(account, level)));
+        map.put("next_interest", bankService.money(bankService.nextInterest(player, account, level)));
         map.put("interest_time", bankService.getInterestTimeRemaining(player));
         map.put("max_interest", bankService.money(level.maxInterest()));
         map.put("upgrade_unlock_balance", bankService.money(bankService.getUpgradeUnlockCombinedBalance()));

@@ -1,7 +1,7 @@
 # Shared accounts: coop balances owned by an id rather than a player, used through the RoyalBankAPI
 # (e.g. RoyalSkyblock coop banks).
 shared-accounts:
-  # Maximum a single shared account can hold. -1 = unlimited.
+  # Maximum a single shared account can hold, below its level's max-balance. -1 = only the level's limit.
   max-balance: -1.0
 
 settings:
@@ -19,6 +19,9 @@ settings:
   first-deposit-bonus:
     enabled: true
     amount: 10.0
+    # Hours of playtime a player needs for the bonus, so new alts can't collect it and transfer it on. Until
+    # then deposits work as usual and the bonus waits for a later one. 0 = off.
+    min-playtime-hours: 0.0
   # Cap on each interest claim (one per interest-cooldown-hours). Negative amount = no global cap.
   max-daily-interest:
     enabled: true
@@ -27,6 +30,8 @@ settings:
   amount-limits:
     min-transaction: 0.01
     max-transaction: 1000000000000.0
+    # Decimals a balance keeps. Money moved to or from the purse is also rounded down to what the economy
+    # plugin keeps, so a whole-number currency never gains or loses the fraction.
     decimal-places: 2
   # Transfers at or above confirm-threshold need /bank transfer confirm within confirm-timeout-seconds.
   # 0 = never ask.
@@ -36,17 +41,35 @@ settings:
     # Hours of playtime both sender and recipient need. Keep it equal to RoyalTrade's
     # min-playtime-hours, or RMT alts just move money through the bank. 0 = off.
     min-playtime-hours: 0.0
+    # Tell players at their next join about transfers they received while offline.
+    notify-offline: true
+  # true: a RoyalMayors "upgrade_cost" perk also changes the money cost of bank upgrades (x0.5 to x2).
+  mayor-upgrade-cost: false
 
 # RoyalMayors perks. A mayor can raise (or lower) the interest rate; this is the most it can multiply it by.
 # The lowest is always x0.5. max-daily-interest and each level's max-interest still cap every claim.
 interest:
   mayor-multiplier-max: 2.0
+  # true: players who are online when their cooldown ends get their interest by themselves, without /bank interest.
+  auto-pay: false
+  # A higher interest rate for players with the permission royalbank.interest.<name>. The highest one counts, and
+  # the caps still apply. Operators have every permission. Example:
+  #   permission-multipliers:
+  #     vip: 1.25
+  permission-multipliers: {}
+
+# /bank top and the %royalbank_rank% and %royalbank_top_<n>_...% placeholders. Everyone can then see the names and
+# balances of the richest players.
+leaderboard:
+  enabled: false
+  size: 100
+  refresh-seconds: 300
 
 transactions:
   max-per-player: 100
   prune-on-startup: true
 
-# Storage backend. SQLITE (default, one server) or MYSQL. Several servers can share one MySQL database.
+# Storage backend. SQLITE (default, one server), MYSQL or MARIADB. Several servers can share one MySQL database.
 # Database work runs on its own thread, so a slow database never freezes the server.
 storage:
   type: SQLITE
@@ -64,6 +87,8 @@ storage:
     password: ""
     properties: "useSSL=false&allowPublicKeyRetrieval=true"
     pool-size: 10
+    # Seconds a bank action waits for an account row another server is changing.
+    lock-wait-seconds: 10
 
 # Anti-abuse: flags large bank transactions and fast balance growth (purse-to-purse transfers are not
 # visible here). Alerts go to the console, staff with royalbank.alerts, and an optional Discord webhook.
@@ -122,7 +147,7 @@ levels:
     upgrade-cost:
       money: 5000000.0
       items:
-        # Supported shorthand format: <namespace>:<id>:<amount>
+        # Format: <namespace>:<id>:<amount>, or the eco way "<namespace>:<id> <amount>". Items of any eco plugin work.
         # Vanilla example: minecraft:GOLD_BLOCK:64
         # EcoItems example: ecoitems:enchanted_gold_block:64
         - "minecraft:GOLD_BLOCK:64"
@@ -203,7 +228,8 @@ levels:
     upgrade-cost:
       money: 50000000.0
       items:
-        - "ecoitems:enchanted_gold_block:50"
+        # Hypixel-style with EcoItems (create the item first): ecoitems:enchanted_gold_block:50
+        - "minecraft:DIAMOND_BLOCK:64"
   6:
     name: "Luxurious Account"
     max-balance: 6000000000.0
@@ -237,7 +263,8 @@ levels:
     upgrade-cost:
       money: 100000000.0
       items:
-        - "ecoitems:enchanted_gold_block:100"
+        # Hypixel-style with EcoItems (create the item first): ecoitems:enchanted_gold_block:100
+        - "minecraft:EMERALD_BLOCK:128"
   7:
     name: "Palatial Account"
     max-balance: 60000000000.0
@@ -275,5 +302,8 @@ levels:
     upgrade-cost:
       money: 200000000.0
       items:
-        - "ecoitems:enchanted_gold_block:200"
-        - "ecoitems:palatial_bank_core:1"
+        # Hypixel-style with EcoItems (create the items first):
+        #   - "ecoitems:enchanted_gold_block:200"
+        #   - "ecoitems:palatial_bank_core:1"
+        - "minecraft:NETHERITE_BLOCK:16"
+        - "minecraft:NETHER_STAR:1"

@@ -1,16 +1,13 @@
 package com.mystipixel.royalbank.message;
 
+import com.mystipixel.royalbank.config.TextFile;
 import com.mystipixel.royalbank.service.OperationResult;
 import com.mystipixel.royalbank.util.Text;
+import com.mystipixel.royalcommon.config.ConfigFile;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,32 +19,21 @@ import java.util.Map;
  */
 public final class MessageManager {
     private final JavaPlugin plugin;
-    private volatile YamlConfiguration messages;
+    private final TextFile file;
 
     public MessageManager(JavaPlugin plugin) {
         this.plugin = plugin;
-        reload();
+        this.file = new TextFile(plugin, "messages.yml");
     }
 
-    public void reload() {
-        File file = new File(plugin.getDataFolder(), "messages.yml");
-        if (!file.exists()) {
-            plugin.saveResource("messages.yml", false);
-        }
-        YamlConfiguration loaded = YamlConfiguration.loadConfiguration(file);
-        try (InputStream in = plugin.getResource("messages.yml")) {
-            if (in != null) {
-                loaded.setDefaults(YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8)));
-            }
-        } catch (IOException exception) {
-            plugin.getLogger().warning("Could not read the bundled messages.yml: " + exception.getMessage());
-        }
-        this.messages = loaded;
+    /** A file that does not parse is reported and the texts from before stay in use. */
+    public ConfigFile.Reload reload() {
+        return file.reload();
     }
 
     // a server file without a prefix keeps using config.yml's settings.messages-prefix, as it always has
     public String prefix() {
-        YamlConfiguration current = messages;
+        YamlConfiguration current = file.yaml();
         String prefix = current.getString("prefix", "");
         if (current.isSet("prefix")) {
             return prefix;
@@ -63,7 +49,7 @@ public final class MessageManager {
 
     public String get(String key, Map<String, String> placeholders) {
         // getString(key, def) would skip the bundled defaults
-        return apply(messages.getString(key), placeholders);
+        return apply(file.yaml().getString(key), placeholders);
     }
 
     public List<String> lines(String key, String... placeholders) {
@@ -72,7 +58,7 @@ public final class MessageManager {
 
     public List<String> lines(String key, Map<String, String> placeholders) {
         List<String> out = new ArrayList<>();
-        for (String line : messages.getStringList(key)) {
+        for (String line : file.yaml().getStringList(key)) {
             out.add(apply(line, placeholders));
         }
         return out;

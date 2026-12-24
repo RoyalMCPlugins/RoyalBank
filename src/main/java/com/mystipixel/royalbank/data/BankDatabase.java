@@ -1,13 +1,13 @@
 package com.mystipixel.royalbank.data;
 
+import com.mystipixel.royalbank.service.Leaderboard;
+import com.mystipixel.royalcommon.storage.Database;
+import com.mystipixel.royalcommon.storage.DatabaseSettings;
 import com.mystipixel.royalcommon.storage.Dialect;
 import com.mystipixel.royalcommon.storage.SchemaVersion;
 import com.mystipixel.royalcommon.storage.Tx;
 import com.mystipixel.royalcommon.storage.TxRunner;
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
 import org.bukkit.OfflinePlayer;
-import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -17,20 +17,19 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.UnaryOperator;
-import java.util.logging.Level;
 import javax.sql.DataSource;
 
 /**
- * SQLite or MySQL behind one HikariCP pool. Driver and pool come from Paper's library loader
+ * SQLite or MySQL through royal-common's {@link Database}. Driver and pool come from Paper's library loader
  * (plugin.yml {@code libraries}), nothing is shaded.
  *
  * <p>Every money change is one transaction that locks the account row, re-reads it and lets a rule decide
@@ -43,7 +42,7 @@ public final class BankDatabase {
     static final int SCHEMA_VERSION = 1;
     // a deadlock, lock wait timeout or busy database is retried this often before the action fails
     static final int TRANSACTION_ATTEMPTS = 3;
-    static final int DEFAULT_CONNECTION_TIMEOUT_SECONDS = 10;
+    private static final String DEFAULT_SQLITE_FILE = "bank.db";
 
     private static final double CONTRIBUTION_EPSILON = 1e-6;
 
@@ -114,8 +113,8 @@ public final class BankDatabase {
     private final UnaryOperator<DataSource> wrap;
 
     private Type type;
-    private HikariDataSource pool;
-    // the pool, or what wrap made of it; every query goes through this
+    private Database pool;
+    // the pool's connections, or what wrap made of it; every query goes through this
     private DataSource dataSource;
     private TxRunner db;
     private File databaseFile; // null when MYSQL
@@ -132,55 +131,25 @@ public final class BankDatabase {
 
     public boolean connect() {
         try {
-            ConfigurationSection storage = plugin.getConfig().getConfigurationSection("storage");
-            if (storage == null) {
-                storage = plugin.getConfig().createSection("storage");
+            DatabaseSettings settings = DatabaseSettings.from(plugin.getConfig().getConfigurationSection("storage"))
+                    .poolName("RoyalBank")
+                    .sqliteFile(DEFAULT_SQLITE_FILE)
+                    .mysqlDatabase("royalbank")
+                    .mysqlPoolSize(10)
+                    .mysqlProperties("useSSL=false")
+                    .build();
+            this.type = settings.isMysql() ? Type.MYSQL : Type.SQLITE;
+            this.pool = Database.open(settings, plugin.getDataFolder(), plugin.getLogger());
+            if (type == Type.SQLITE) {
+                databaseFile = new File(plugin.getDataFolder(),
+                        plugin.getConfig().getString("storage.sqlite-file", DEFAULT_SQLITE_FILE));
             }
-            String rawType = storage.getString("type", "SQLITE").toUpperCase(Locale.ROOT);
-            this.type = "MYSQL".equals(rawType) ? Type.MYSQL : Type.SQLITE;
-
-            HikariConfig hikari = new HikariConfig();
-            hikari.setPoolName("RoyalBank");
-            int timeoutSeconds = Math.max(1, storage.getInt("connection-timeout-seconds", DEFAULT_CONNECTION_TIMEOUT_SECONDS));
-            hikari.setConnectionTimeout(timeoutSeconds * 1000L);
-
-            if (type == Type.MYSQL) {
-                ConfigurationSection my = storage.getConfigurationSection("mysql");
-                if (my == null) {
-                    my = storage.createSection("mysql");
-                }
-                String host = my.getString("host", "localhost");
-                int port = my.getInt("port", 3306);
-                String database = my.getString("database", "royalbank");
-                String props = my.getString("properties", "useSSL=false");
-                loadDriver("com.mysql.cj.jdbc.Driver");
-                hikari.setJdbcUrl("jdbc:mysql://" + host + ":" + port + "/" + database + "?" + props);
-                hikari.setDriverClassName("com.mysql.cj.jdbc.Driver");
-                hikari.setUsername(my.getString("username", "root"));
-                hikari.setPassword(my.getString("password", ""));
-                hikari.setMaximumPoolSize(Math.max(1, my.getInt("pool-size", 10)));
-            } else {
-                File dataFolder = plugin.getDataFolder();
-                if (!dataFolder.exists() && !dataFolder.mkdirs()) {
-                    plugin.getLogger().severe("Could not create plugin data folder: " + dataFolder.getAbsolutePath());
-                    return false;
-                }
-                databaseFile = new File(dataFolder, storage.getString("sqlite-file", "bank.db"));
-                loadDriver("org.sqlite.JDBC");
-                hikari.setJdbcUrl("jdbc:sqlite:" + databaseFile.getAbsolutePath());
-                hikari.setDriverClassName("org.sqlite.JDBC");
-                hikari.setMaximumPoolSize(SqliteSettings.POOL_SIZE);
-                // driver properties, not connectionInitSql: sqlite-jdbc runs only the first statement of it
-                hikari.setDataSourceProperties(SqliteSettings.properties());
-            }
-
-            this.pool = openPool(hikari);
-            this.dataSource = wrap.apply(pool);
+            this.dataSource = wrap.apply(pool.dataSource());
             this.db = new TxRunner(dataSource, TRANSACTION_ATTEMPTS);
             migrate();
-            plugin.getLogger().info("RoyalBank connected to " + type + " storage.");
+            createExtraTables();
             return true;
-        } catch (Exception exception) {
+        } catch (SQLException | RuntimeException exception) {
             plugin.getLogger().severe("RoyalBank storage init failed: " + exception.getMessage());
             if (pool != null) {
                 pool.close();
@@ -188,30 +157,6 @@ public final class BankDatabase {
                 dataSource = null;
             }
             return false;
-        }
-    }
-
-    // Switching a fresh SQLite file to WAL takes a lock that busy_timeout doesn't cover, so a second
-    // server opening the same file at the same moment gets SQLITE_BUSY at once. Try again a few times.
-    private HikariDataSource openPool(HikariConfig hikari) throws InterruptedException {
-        for (int attempt = 1; ; attempt++) {
-            try {
-                return new HikariDataSource(hikari);
-            } catch (RuntimeException failed) {
-                String message = String.valueOf(failed.getMessage());
-                if (type != Type.SQLITE || !message.contains("SQLITE_BUSY") || attempt >= 10) {
-                    throw failed;
-                }
-                Thread.sleep(200L * attempt);
-            }
-        }
-    }
-
-    private void loadDriver(String driverClass) {
-        try {
-            Class.forName(driverClass, true, getClass().getClassLoader());
-        } catch (ClassNotFoundException exception) {
-            plugin.getLogger().log(Level.WARNING, "JDBC driver not found on classpath: " + driverClass, exception);
         }
     }
 
@@ -230,6 +175,7 @@ public final class BankDatabase {
 
     // each step checks before it changes anything: on MySQL a server that dies half way runs it again
     private void migrate() throws SQLException {
+        boolean firstStart = !hasAccountsTable();
         int before = new SchemaVersion(db, "royalbank").ensure(SCHEMA_VERSION, (connection, dialect, from, to) -> {
             if (from < 1) {
                 createTables(connection);
@@ -239,10 +185,26 @@ public final class BankDatabase {
         if (before < SCHEMA_VERSION) {
             plugin.getLogger().info("Database schema migrated from version " + before + " to " + SCHEMA_VERSION + ".");
         }
+        warnAboutLeftBehindFile(firstStart);
         // NULL means "not known yet" (a row written without the column) and starts at the current balance
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
             statement.executeUpdate("UPDATE player_banks SET min_balance_since_claim = balance WHERE min_balance_since_claim IS NULL");
+        }
+    }
+
+    private boolean hasAccountsTable() throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            return hasColumn(connection, "player_banks", "uuid");
+        }
+    }
+
+    // "mariadb" used to be read as SQLite, and a switch to MySQL starts empty; either looks like lost balances
+    private void warnAboutLeftBehindFile(boolean firstStart) {
+        File file = new File(plugin.getDataFolder(), DEFAULT_SQLITE_FILE);
+        if (mysql() && firstStart && file.length() > 0) {
+            plugin.getLogger().warning("This MySQL database had no RoyalBank tables, so every account starts empty."
+                    + " The accounts in " + file.getName() + " are not copied over; set storage.type to sqlite to use them again.");
         }
     }
 
@@ -336,6 +298,129 @@ public final class BankDatabase {
         }
     }
 
+    // Not part of the versioned schema: older builds ignore these tables, so going back to one stays possible.
+    private void createExtraTables() throws SQLException {
+        String id = mysql() ? "BIGINT PRIMARY KEY AUTO_INCREMENT" : "INTEGER PRIMARY KEY AUTOINCREMENT";
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_transfer_notices (id " + id
+                    + ", uuid VARCHAR(36) NOT NULL, sender VARCHAR(32) NOT NULL, amount DOUBLE NOT NULL,"
+                    + " created_at BIGINT NOT NULL" + (mysql() ? ", KEY idx_bank_transfer_notices_uuid (uuid)" : "") + ")");
+            if (!mysql()) {
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_bank_transfer_notices_uuid ON bank_transfer_notices(uuid)");
+            }
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_preferences (uuid VARCHAR(36) PRIMARY KEY,"
+                    + " accept_transfers INTEGER NOT NULL DEFAULT 1)");
+        }
+    }
+
+    /** A transfer the recipient has not been told about yet. */
+    public record Notice(String sender, double amount) {
+    }
+
+    public void addNotice(UUID recipient, Notice notice) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "INSERT INTO bank_transfer_notices (uuid, sender, amount, created_at) VALUES (?, ?, ?, ?)")) {
+            statement.setString(1, recipient.toString());
+            statement.setString(2, notice.sender());
+            statement.setDouble(3, notice.amount());
+            statement.setLong(4, Instant.now().getEpochSecond());
+            statement.executeUpdate();
+        }
+    }
+
+    /** The player's notices, oldest first, removed so they are shown once. */
+    public List<Notice> takeNotices(UUID player) throws SQLException {
+        return db.inTransaction(tx -> {
+            List<Notice> notices = new ArrayList<>();
+            long last = 0L;
+            try (PreparedStatement statement = tx.connection().prepareStatement(
+                    "SELECT id, sender, amount FROM bank_transfer_notices WHERE uuid = ? ORDER BY id")) {
+                statement.setString(1, player.toString());
+                try (ResultSet rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        last = rows.getLong("id");
+                        notices.add(new Notice(rows.getString("sender"), rows.getDouble("amount")));
+                    }
+                }
+            }
+            if (!notices.isEmpty()) {
+                try (PreparedStatement statement = tx.connection().prepareStatement(
+                        "DELETE FROM bank_transfer_notices WHERE uuid = ? AND id <= ?")) {
+                    statement.setString(1, player.toString());
+                    statement.setLong(2, last);
+                    statement.executeUpdate();
+                }
+            }
+            return notices;
+        });
+    }
+
+    public void pruneNotices(long olderThanEpochSecond) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("DELETE FROM bank_transfer_notices WHERE created_at < ?")) {
+            statement.setLong(1, olderThanEpochSecond);
+            statement.executeUpdate();
+        }
+    }
+
+    /** False when the player turned incoming transfers off. */
+    public boolean acceptsTransfers(UUID player) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT accept_transfers FROM bank_preferences WHERE uuid = ?")) {
+            statement.setString(1, player.toString());
+            try (ResultSet row = statement.executeQuery()) {
+                return !row.next() || row.getInt(1) != 0;
+            }
+        }
+    }
+
+    /** Flips the setting and returns the new value. */
+    public boolean toggleAcceptsTransfers(UUID player) throws SQLException {
+        boolean accept = !acceptsTransfers(player);
+        String upsert = mysql()
+                ? "INSERT INTO bank_preferences (uuid, accept_transfers) VALUES (?, ?)"
+                + " ON DUPLICATE KEY UPDATE accept_transfers = VALUES(accept_transfers)"
+                : "INSERT INTO bank_preferences (uuid, accept_transfers) VALUES (?, ?)"
+                + " ON CONFLICT(uuid) DO UPDATE SET accept_transfers = excluded.accept_transfers";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(upsert)) {
+            statement.setString(1, player.toString());
+            statement.setInt(2, accept ? 1 : 0);
+            statement.executeUpdate();
+        }
+        return accept;
+    }
+
+    /**
+     * The richest personal accounts. Shared (coop) accounts live in the same table and are told apart by their
+     * depositors and transaction types.
+     */
+    public List<Leaderboard.Entry> richest(int limit) throws SQLException {
+        // the shared-account checks run on a few more rows than needed instead of on every account
+        String sql = "SELECT uuid, username, balance FROM (SELECT uuid, username, balance FROM player_banks"
+                + " WHERE balance > 0 ORDER BY balance DESC, uuid LIMIT ?) b"
+                + " WHERE NOT EXISTS (SELECT 1 FROM coop_contributions c WHERE c.account_id = b.uuid)"
+                + " AND NOT EXISTS (SELECT 1 FROM shared_banks s WHERE s.id = b.uuid)"
+                + " AND NOT EXISTS (SELECT 1 FROM bank_transactions t WHERE t.uuid = b.uuid AND t.type LIKE 'COOP%')"
+                + " ORDER BY balance DESC, uuid LIMIT ?";
+        List<Leaderboard.Entry> entries = new ArrayList<>();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, limit * 2 + 50);
+            statement.setInt(2, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    entries.add(new Leaderboard.Entry(UUID.fromString(rows.getString("uuid")), rows.getString("username"),
+                            rows.getDouble("balance")));
+                }
+            }
+        }
+        return entries;
+    }
+
     // player_banks files from older builds; MySQL tables were always created with bonus_claimed
     private void addMissingColumns(Connection connection) throws SQLException {
         addColumn(connection, "bonus_claimed", mysql() ? "TINYINT NOT NULL DEFAULT 0" : "INTEGER NOT NULL DEFAULT 0");
@@ -366,7 +451,8 @@ public final class BankDatabase {
 
     /**
      * Creates the account if it is missing and never overwrites one that exists; a changed name only updates
-     * the username. On a database failure it logs and returns an unsaved starting account.
+     * the username. On a database failure it logs and throws {@link AccountLoadException}, so a failed read is
+     * never mistaken for an empty account.
      */
     public BankAccount getOrCreateAccount(OfflinePlayer player, int startingLevel) {
         String name = player.getName();
@@ -378,7 +464,14 @@ public final class BankDatabase {
             return db.inTransaction(tx -> lockOrCreate(tx, key));
         } catch (SQLException exception) {
             plugin.getLogger().severe("Could not load bank account " + key.uuid() + ": " + exception.getMessage());
-            return new BankAccount(key.uuid(), key.username(), 0.0, key.level(), 0L, false);
+            throw new AccountLoadException(key.uuid(), exception);
+        }
+    }
+
+    /** The account row could not be read or created. */
+    public static final class AccountLoadException extends RuntimeException {
+        public AccountLoadException(UUID uuid, Throwable cause) {
+            super("Could not load bank account " + uuid, cause);
         }
     }
 
@@ -390,8 +483,9 @@ public final class BankDatabase {
                 return resultSet.next() ? Optional.of(readAccount(resultSet)) : Optional.empty();
             }
         } catch (SQLException exception) {
+            // a failed read must not look like "no account": an export would then hand out an empty snapshot
             plugin.getLogger().severe("Could not load bank account " + uuid + ": " + exception.getMessage());
-            return Optional.empty();
+            throw new AccountLoadException(uuid, exception);
         }
     }
 
@@ -683,17 +777,28 @@ public final class BankDatabase {
         statement.setString(2, type);
         statement.setDouble(3, amount);
         statement.setDouble(4, balanceAfter);
-        statement.setLong(5, java.time.Instant.now().getEpochSecond());
+        statement.setLong(5, Instant.now().getEpochSecond());
         statement.setString(6, note == null ? "" : note);
     }
 
     public List<BankTransaction> getRecentTransactions(UUID uuid, int limit) {
-        String sql = "SELECT id, type, amount, balance_after, created_at, note FROM bank_transactions WHERE uuid = ? ORDER BY created_at DESC, id DESC LIMIT ?";
+        return getRecentTransactions(uuid, null, limit, 0);
+    }
+
+    /** Newest first. type: a stored type id such as DEPOSIT, or null for all. */
+    public List<BankTransaction> getRecentTransactions(UUID uuid, String type, int limit, int offset) {
+        String sql = "SELECT id, type, amount, balance_after, created_at, note FROM bank_transactions WHERE uuid = ?"
+                + (type == null ? "" : " AND type = ?") + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?";
         List<BankTransaction> transactions = new ArrayList<>();
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, uuid.toString());
-            statement.setInt(2, Math.max(1, limit));
+            int parameter = 1;
+            statement.setString(parameter++, uuid.toString());
+            if (type != null) {
+                statement.setString(parameter++, type);
+            }
+            statement.setInt(parameter++, Math.max(1, limit));
+            statement.setInt(parameter, Math.max(0, offset));
             try (ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) {
                     transactions.add(new BankTransaction(

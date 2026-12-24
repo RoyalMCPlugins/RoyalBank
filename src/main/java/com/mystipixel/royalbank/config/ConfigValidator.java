@@ -1,20 +1,46 @@
 package com.mystipixel.royalbank.config;
 
+import com.mystipixel.royalbank.hooks.EcoHook;
+import com.mystipixel.royalbank.hooks.VaultHook;
+import com.mystipixel.royalbank.util.Amounts;
+import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class ConfigValidator {
     private final JavaPlugin plugin;
     private final LevelManager levelManager;
+    private final VaultHook vaultHook;
 
-    public ConfigValidator(JavaPlugin plugin, LevelManager levelManager) {
+    public ConfigValidator(JavaPlugin plugin, LevelManager levelManager, VaultHook vaultHook) {
         this.plugin = plugin;
         this.levelManager = levelManager;
+        this.vaultHook = vaultHook;
     }
 
     public void validate() {
         validateMainConfig();
         // gui/*.yml menus are validated by the menu engine at load time
+        // next tick: EcoItems registers its items after RoyalBank enables
+        Bukkit.getScheduler().runTask(plugin, this::validateCustomItems);
+    }
+
+    private void validateCustomItems() {
+        EcoHook eco = new EcoHook();
+        for (BankLevel level : levelManager.getLevels().values()) {
+            for (ItemRequirement requirement : level.itemRequirements()) {
+                if (requirement.type() != RequirementType.ECOITEMS) {
+                    continue;
+                }
+                if (!eco.isPresent()) {
+                    warn("Level " + level.level() + " needs " + requirement.customItemId()
+                            + " but eco is not installed, so nobody can upgrade to it.");
+                } else if (eco.resolve(requirement.customItemId(), 1) == null) {
+                    warn("Level " + level.level() + " needs " + requirement.customItemId()
+                            + ", which no eco plugin provides, so nobody can upgrade to it. Create the item or change the id.");
+                }
+            }
+        }
     }
 
     private void validateMainConfig() {
@@ -29,6 +55,16 @@ public final class ConfigValidator {
         if (config.getDouble("settings.amount-limits.max-transaction", 0.0) <= 0.0) {
             warn("settings.amount-limits.max-transaction should be greater than 0.");
         }
+        if (config.isSet("settings.interest-cooldown-hours") && config.getLong("settings.interest-cooldown-hours") < 1) {
+            warn("settings.interest-cooldown-hours must be at least 1; using 1 hour.");
+        }
+        int decimals = Amounts.decimals(plugin);
+        vaultHook.fractionalDigits().ifPresent(digits -> {
+            if (digits < decimals) {
+                warn("settings.amount-limits.decimal-places is " + decimals + " but the economy keeps only " + digits
+                        + " decimals. Deposits and withdrawals are rounded down to what the economy can move.");
+            }
+        });
         if (config.getInt("transactions.max-per-player", 100) < 10) {
             warn("transactions.max-per-player is very low; players may lose visible history quickly.");
         }
@@ -42,9 +78,6 @@ public final class ConfigValidator {
                 warn("Level " + level.level() + " has lower max-balance than the previous configured level.");
             }
             previousMaxBalance = level.maxBalance();
-            if (level.upgradeMoneyCost() < 0.0) {
-                warn("Level " + level.level() + " has negative upgrade-cost.money.");
-            }
             validateTranches(level);
         }
     }

@@ -272,11 +272,11 @@ class BankDbThreadTest {
         AtomicBoolean gold = new AtomicBoolean(true);
         goldBlocks(steve, gold);
         assertTrue(run(service.upgrade(steve)).success());
-        assertTrue(run(service.setBalance(alex, 5.0)).success());
-        assertTrue(run(service.addBalance(alex, 5.0)).success());
-        assertTrue(run(service.removeBalance(alex, 1.0)).success());
-        assertTrue(run(service.setLevel(alex, 2)).success());
-        assertTrue(run(service.resetAccount(alex)).success());
+        assertTrue(run(service.setBalance(alex, 5.0, "Admin")).success());
+        assertTrue(run(service.addBalance(alex, 5.0, "Admin")).success());
+        assertTrue(run(service.removeBalance(alex, 1.0, "Admin")).success());
+        assertTrue(run(service.setLevel(alex, 2, "Admin")).success());
+        assertTrue(run(service.resetAccount(alex, "Admin")).success());
         assertEquals("Alex", run(service.adminAccount(alex)).username());
         assertFalse(run(service.getRecentTransactions(steve.getUniqueId(), 10)).isEmpty());
         run(service.pruneTransactions(100));
