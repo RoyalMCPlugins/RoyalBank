@@ -100,6 +100,7 @@ class BankServiceInterestTest {
 
     private Player player(String name, double balance) {
         Player player = mock(Player.class);
+        when(player.isOnline()).thenReturn(true);
         when(player.getUniqueId()).thenReturn(UUID.randomUUID());
         when(player.getName()).thenReturn(name);
         assertTrue(database.saveAccount(new BankAccount(player.getUniqueId(), name, balance, 1, 0L, true)));
