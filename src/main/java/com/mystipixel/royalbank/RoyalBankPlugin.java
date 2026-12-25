@@ -3,6 +3,7 @@ package com.mystipixel.royalbank;
 import com.mystipixel.royalbank.command.BankCommand;
 import com.mystipixel.royalbank.service.BalanceRefresher;
 import com.mystipixel.royalbank.service.BankService;
+import com.mystipixel.royalbank.service.DeathLoss;
 import com.mystipixel.royalbank.service.Leaderboard;
 import com.mystipixel.royalbank.config.ConfigValidator;
 import com.mystipixel.royalbank.config.LevelManager;
@@ -51,6 +52,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
     private ConfigFile config;
     private VaultHook vaultHook;
     private BankDatabase database;
+    private DeathLoss deathLoss;
     private LevelManager levelManager;
     private BankService bankService;
     private MainQueue mainQueue;
@@ -160,6 +162,8 @@ public final class RoyalBankPlugin extends JavaPlugin {
         cleanUp();
         getServer().getScheduler().runTaskTimer(this, this::cleanUp, TICKS_PER_DAY, TICKS_PER_DAY);
         this.leaderboard = new Leaderboard(this, database, dbExecutor);
+        this.deathLoss = new DeathLoss(this, vaultHook, messageManager, levelManager, bankService);
+        getServer().getPluginManager().registerEvents(deathLoss, this);
         startTimers();
 
         BankCommand bankCommand = new BankCommand(this, bankService, levelManager, bankGui, leaderboard);
@@ -230,6 +234,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
             return;
         }
         leaderboard.start();
+        deathLoss.reload();
         if (interestTimer != null) {
             interestTimer.cancel();
             interestTimer = null;

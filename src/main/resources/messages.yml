@@ -130,6 +130,11 @@ payment:
   pending: "&eThe bank did not answer. Your {amount} &eis safe and is put right within a minute or so."
   held: "&cYour payment of {amount} &cneeds staff attention. Please contact an admin."
 
+# config.yml's death-loss.
+death-loss:
+  lost: "&cYou died and lost &f{amount}&c from your purse. Money in the bank is safe."
+  protected: "&aYou died, but your protection item saved &f{amount}&a."
+
 deposit:
   usage: "&cUsage: /bank deposit <amount|all|half|25%>"
   bank-full: "&cYour bank is already full. Upgrade it to store more money."

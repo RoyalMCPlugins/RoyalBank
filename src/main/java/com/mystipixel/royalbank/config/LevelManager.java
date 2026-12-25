@@ -210,6 +210,11 @@ public final class LevelManager {
         return new ItemRequirement(type, null, normalizeCustomItemId(id), amount);
     }
 
+    /** An item written like those of upgrade-cost; null, with a warning, when it is not valid. */
+    public ItemRequirement parseItem(String raw) {
+        return parseNamespacedRequirement(raw);
+    }
+
     private ItemRequirement parseNamespacedRequirement(String rawRequirement) {
         // "ecoitems:some_item 16", the way eco configs write an amount
         Matcher ecoStyle = ECO_STYLE.matcher(rawRequirement.trim());
