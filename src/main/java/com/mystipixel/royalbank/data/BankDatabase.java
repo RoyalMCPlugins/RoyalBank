@@ -158,7 +158,6 @@ public final class BankDatabase {
                     .sqliteFile(DEFAULT_SQLITE_FILE)
                     .mysqlDatabase("royalbank")
                     .mysqlPoolSize(10)
-                    .mysqlProperties("useSSL=false")
                     .build();
             this.type = settings.isMysql() ? Type.MYSQL : Type.SQLITE;
             this.pool = Database.open(settings, plugin.getDataFolder(), plugin.getLogger());

@@ -1,9 +1,9 @@
 package com.mystipixel.royalbank.util;
 
+import com.mystipixel.royalcommon.text.Colors;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
-import org.bukkit.ChatColor;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -21,7 +21,7 @@ public final class Text {
     }
 
     public static String color(String text) {
-        return ChatColor.translateAlternateColorCodes('&', text == null ? "" : text);
+        return Colors.legacy(text);
     }
 
     // For item names and lore: turns off the default italic. Chat goes through color(), where
