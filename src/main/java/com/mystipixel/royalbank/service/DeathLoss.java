@@ -102,22 +102,21 @@ public final class DeathLoss implements Listener {
         for (ItemRequirement item : protection) {
             if (event.getKeepInventory()) {
                 ItemStack[] contents = player.getInventory().getContents();
-                if (use(Arrays.asList(contents), item, consume)) {
+                if (use(Arrays.asList(contents), item, consume, true)) {
                     if (consume) {
                         player.getInventory().setContents(contents);
                     }
                     return true;
                 }
-            } else if (use(event.getDrops(), item, consume) || use(event.getItemsToKeep(), item, consume)) {
-                event.getDrops().removeIf(Objects::isNull);
-                event.getItemsToKeep().removeIf(Objects::isNull);
+            } else if (use(event.getDrops(), item, consume, false) || use(event.getItemsToKeep(), item, consume, false)) {
                 return true;
             }
         }
         return false;
     }
 
-    private boolean use(List<ItemStack> items, ItemRequirement wanted, boolean consume) {
+    // slots: the list is an inventory, where a used up stack leaves an empty slot
+    private boolean use(List<ItemStack> items, ItemRequirement wanted, boolean consume, boolean slots) {
         int held = items.stream().filter(item -> bank.matchesRequirement(item, wanted)).mapToInt(ItemStack::getAmount).sum();
         if (held < wanted.amount()) {
             return false;
@@ -131,7 +130,13 @@ public final class DeathLoss implements Listener {
                 // the list may hold the real item or a copy, so it gets a new one either way
                 ItemStack rest = item.clone();
                 rest.setAmount(item.getAmount() - taken);
-                items.set(i, rest.getAmount() > 0 ? rest : null);
+                if (rest.getAmount() > 0) {
+                    items.set(i, rest);
+                } else if (slots) {
+                    items.set(i, null);
+                } else {
+                    items.remove(i--);
+                }
             }
         }
         return true;
