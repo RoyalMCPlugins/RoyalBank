@@ -68,6 +68,7 @@ royalbank.upgrade   default: true
 royalbank.transfer  default: true
 royalbank.top       default: true
 royalbank.interest.<name>   higher interest, see interest.permission-multipliers
+royalbank.deathloss.bypass  default: false, never loses money on death
 royalbank.admin     default: op
 royalbank.alerts    default: op
 ```
@@ -99,6 +100,13 @@ Several servers can share one MySQL database. Each needs its own `plugins/RoyalB
 creates; when you copy a server folder, delete that file from the copy. Update all of these servers together.
 
 `storage.type` is `SQLITE`, `MYSQL` or `MARIADB`; anything else is an error.
+
+## Losing money on death
+
+`death-loss.enabled: true` makes dying cost a share of the purse, while money in the bank stays safe. It is off by
+default. `percent`, `safe-amount` and `max-loss` set how much; `disabled-worlds`, `protection-items` and the permission
+`royalbank.deathloss.bypass` set who is spared. Run `/bank reload` after a change. If another plugin already takes money
+on death, use only one of them.
 
 ## Upgrade item requirements
 

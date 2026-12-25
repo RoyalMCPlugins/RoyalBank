@@ -170,6 +170,15 @@ class BankFeaturesTest {
     }
 
     @Test
+    void aLossIsRoundedDown() {
+        assertEquals(0.29, service.purseRoundedDown(0.29));
+        assertEquals(0.3, service.purseRoundedDown(0.1 * 3));
+        assertEquals(10.55, service.purseRoundedDown(10.559));
+        config.set("settings.amount-limits.decimal-places", 0);
+        assertEquals(10.0, service.purseRoundedDown(10.5));
+    }
+
+    @Test
     void shortAmountsNeverShowMoreThanThereIs() {
         assertEquals("$999.99", Text.shortMoney(999.999, "$"));
         assertEquals("$1.5k", Text.shortMoney(1_500.0, "$"));

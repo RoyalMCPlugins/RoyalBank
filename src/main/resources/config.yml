@@ -65,6 +65,28 @@ leaderboard:
   size: 100
   refresh-seconds: 300
 
+# Dying costs a share of the purse; money in the bank is safe. Off by default. If another plugin already takes
+# money on death, turn on only one of the two.
+death-loss:
+  enabled: false
+  # Percent of the purse, 0 to 100.
+  percent: 50.0
+  # This much of the purse is never taken, so new players keep their first coins.
+  safe-amount: 0.0
+  # The most one death can cost. -1 = no limit.
+  max-loss: -1.0
+  # World names where dying costs nothing, e.g. ["spawn", "arena"].
+  disabled-worlds: []
+  # Carrying one of these saves the money: in the inventory, armour or off hand, not on the cursor, and without
+  # Curse of Vanishing. Written like the items of upgrade-cost. Example:
+  #   protection-items:
+  #     - "minecraft:TOTEM_OF_UNDYING:1"
+  #     - "ecoitems:coin_pouch:1"
+  # Players with the permission royalbank.deathloss.bypass never lose money and keep the item.
+  protection-items: []
+  # true: the item is used up by the death it covers.
+  consume-protection-item: true
+
 transactions:
   max-per-player: 100
   # Older history is removed at startup and once a day. false = keep everything.

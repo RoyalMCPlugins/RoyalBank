@@ -1936,6 +1936,11 @@ public final class BankService implements Listener, RoyalBankAPI {
 
     // Money that crosses to or from the purse, rounded down to what the economy keeps: a whole-number economy
     // asked for 0.5 moves 0 or 1, which would burn or mint the difference. round() first, or 99.999999 becomes 99.
+    // never more than value; the tiny addition keeps 0.29999999999 from losing its last coin
+    double purseRoundedDown(double value) {
+        return Amounts.roundDown(value + 1e-9, purseDecimals());
+    }
+
     private double purseAmount(double value) {
         return payable(value, purseDecimals());
     }
@@ -2005,7 +2010,7 @@ public final class BankService implements Listener, RoyalBankAPI {
         }
     }
 
-    private boolean matchesRequirement(ItemStack item, ItemRequirement requirement) {
+    boolean matchesRequirement(ItemStack item, ItemRequirement requirement) {
         if (item == null || item.getType().isAir()) {
             return false;
         }
