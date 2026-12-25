@@ -64,9 +64,9 @@ class DeathLossTest {
         VaultHook vault = mock(VaultHook.class);
         when(vault.getEconomy()).thenReturn(economy);
         LevelManager levels = mock(LevelManager.class);
-        when(levels.parseItem("ecoitems:ward:2")).thenReturn(WARD);
+        when(levels.parseItem("death-loss.protection-items", "ecoitems:ward:2")).thenReturn(WARD);
         bank = mock(BankService.class);
-        when(bank.purseAmount(anyDouble())).thenAnswer(i -> i.getArgument(0));
+        when(bank.purseRoundedDown(anyDouble())).thenAnswer(i -> i.getArgument(0));
         when(bank.money(anyDouble())).thenAnswer(i -> "$" + i.getArgument(0));
         deaths = new DeathLoss(plugin, vault, TestMessages.bundled(folder), levels, bank);
 

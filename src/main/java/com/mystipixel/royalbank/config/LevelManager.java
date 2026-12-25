@@ -210,9 +210,15 @@ public final class LevelManager {
         return new ItemRequirement(type, null, normalizeCustomItemId(id), amount);
     }
 
-    /** An item written like those of upgrade-cost; null, with a warning, when it is not valid. */
-    public ItemRequirement parseItem(String raw) {
-        return parseNamespacedRequirement(raw);
+    /** An item of another setting, written like those of upgrade-cost; null, with a warning, when it is not valid. */
+    public ItemRequirement parseItem(String setting, String raw) {
+        int before = problems.size();
+        ItemRequirement item = parseNamespacedRequirement(raw);
+        if (item == null) {
+            problems = new ArrayList<>(problems.subList(0, before));
+            plugin.getLogger().warning("The line above is about " + setting + ".");
+        }
+        return item;
     }
 
     private ItemRequirement parseNamespacedRequirement(String rawRequirement) {

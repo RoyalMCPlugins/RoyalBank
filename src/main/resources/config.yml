@@ -77,7 +77,8 @@ death-loss:
   max-loss: -1.0
   # World names where dying costs nothing, e.g. ["spawn", "arena"].
   disabled-worlds: []
-  # Carrying one of these saves the money, written like the items of upgrade-cost. Example:
+  # Carrying one of these saves the money: in the inventory, armour or off hand, not on the cursor, and without
+  # Curse of Vanishing. Written like the items of upgrade-cost. Example:
   #   protection-items:
   #     - "minecraft:TOTEM_OF_UNDYING:1"
   #     - "ecoitems:coin_pouch:1"

@@ -23,6 +23,7 @@ import java.util.logging.Level;
 /** death-loss: a share of the purse is lost on death. The bank is never touched. */
 public final class DeathLoss implements Listener {
 
+    private static final List<String> NUMBERS = List.of("percent", "safe-amount", "max-loss");
     private static final String BYPASS = "royalbank.deathloss.bypass";
 
     private final JavaPlugin plugin;
@@ -45,7 +46,12 @@ public final class DeathLoss implements Listener {
         FileConfiguration config = plugin.getConfig();
         List<String> raw = config.getBoolean("death-loss.enabled", false)
                 ? config.getStringList("death-loss.protection-items") : List.of();
-        protection = raw.stream().map(levels::parseItem).filter(Objects::nonNull).toList();
+        for (String number : config.getBoolean("death-loss.enabled", false) ? NUMBERS : List.<String>of()) {
+            if (config.isSet("death-loss." + number) && !(config.get("death-loss." + number) instanceof Number)) {
+                plugin.getLogger().warning("death-loss." + number + " is not a plain number, so its default is used.");
+            }
+        }
+        protection = raw.stream().map(line -> levels.parseItem("death-loss.protection-items", line)).filter(Objects::nonNull).toList();
         if (protection.size() < raw.size()) {
             plugin.getLogger().warning("death-loss.protection-items has " + (raw.size() - protection.size())
                     + " line(s) that are not valid and protect nobody.");
@@ -67,7 +73,7 @@ public final class DeathLoss implements Listener {
         }
         Economy economy = vault.getEconomy();
         try {
-            double lost = bank.purseAmount(loss(economy.getBalance(player), config.getDouble("death-loss.percent", 0.0),
+            double lost = bank.purseRoundedDown(loss(economy.getBalance(player), config.getDouble("death-loss.percent", 50.0),
                     config.getDouble("death-loss.safe-amount", 0.0), config.getDouble("death-loss.max-loss", -1.0)));
             if (lost <= 0.0) {
                 return;
