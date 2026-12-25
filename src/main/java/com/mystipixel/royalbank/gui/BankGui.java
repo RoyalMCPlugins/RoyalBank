@@ -18,6 +18,7 @@ import com.mystipixel.royalbank.util.Text;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.OfflinePlayer;
 import org.bukkit.Sound;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
@@ -75,6 +76,32 @@ public final class BankGui implements Listener {
         open(player, MenuManager.MAIN);
     }
 
+    /** The bank and history of another player as they see it; clicks only move between the menus. */
+    public void openView(Player staff, OfflinePlayer target) {
+        messages.send(staff, "admin.view.opened", "player", String.valueOf(target.getName()));
+        openView(staff, MenuManager.MAIN, target);
+    }
+
+    // reads the account again for every menu, so staff see what is stored now
+    private void openView(Player staff, String menuId, OfflinePlayer target) {
+        MenuTemplate template = menus.get(menuId);
+        if (template == null) {
+            return;
+        }
+        CompletableFuture<List<BankTransaction>> history = menuId.equals(MenuManager.TRANSACTIONS) && !template.contentSlots().isEmpty()
+                ? bankService.getRecentTransactions(target.getUniqueId(), template.contentSlots().size())
+                : CompletableFuture.completedFuture(List.of());
+        bankService.readAccount(target).thenCombine(history, (account, transactions) -> {
+            if (staff.isOnline()) {
+                open(staff, new Subject(target, account, true), menuId, template, transactions);
+            }
+            return null;
+        }).exceptionally(failure -> {
+            messages.send(staff, "admin.account-unavailable", "player", String.valueOf(target.getName()));
+            return null;
+        });
+    }
+
     public void openDeposit(Player player) {
         open(player, MenuManager.DEPOSIT);
     }
@@ -98,44 +125,53 @@ public final class BankGui implements Listener {
             return;
         }
         if (!menuId.equals(MenuManager.TRANSACTIONS) || template.contentSlots().isEmpty()) {
-            open(player, menuId, template, List.of());
+            open(player, own(player), menuId, template, List.of());
             return;
         }
         // the history is read on the database thread; the menu opens once it is back
         bankService.getRecentTransactions(player.getUniqueId(), template.contentSlots().size())
                 .thenAccept(transactions -> {
                     if (player.isOnline()) {
-                        open(player, menuId, template, transactions);
+                        open(player, own(player), menuId, template, transactions);
                     }
                 });
     }
 
-    private void open(Player player, String menuId, MenuTemplate template, List<BankTransaction> transactions) {
-        Inventory inventory = Bukkit.createInventory(new BankHolder(menuId), template.size(), Text.color(template.title()));
+    private Subject own(Player player) {
+        return new Subject(player, bankService.getAccount(player), false);
+    }
+
+    // player looks at the menu, subject is whose bank it shows
+    private void open(Player player, Subject subject, String menuId, MenuTemplate template, List<BankTransaction> transactions) {
+        String title = subject.viewOnly()
+                ? template.title() + messages.get("admin.view.title-suffix", "player", String.valueOf(subject.player().getName()))
+                : template.title();
+        Inventory inventory = Bukkit.createInventory(new BankHolder(menuId, subject.viewOnly() ? subject.player() : null),
+                template.size(), Text.color(title));
         template.applyFiller(inventory);
 
-        GuiContext context = context(player);
-        Map<String, String> placeholders = placeholders(player, context);
+        GuiContext context = context(subject);
+        Map<String, String> placeholders = placeholders(subject.player(), context);
 
         for (MenuSlot slot : template.slots()) {
-            inventory.setItem(slot.index(), renderSlot(player, context, placeholders, slot));
+            inventory.setItem(slot.index(), renderSlot(subject.player(), context, placeholders, slot));
         }
 
         if (menuId.equals(MenuManager.TRANSACTIONS)) {
             fillTransactions(inventory, template, transactions);
         } else if (menuId.equals(MenuManager.CONFIRM_UPGRADE)) {
-            fillUpgradeCosts(player, inventory, template);
+            fillUpgradeCosts(subject, inventory, template);
         }
 
         player.openInventory(inventory);
         playSound(template, player, "sounds.open");
     }
 
-    private ItemStack renderSlot(Player player, GuiContext context, Map<String, String> placeholders, MenuSlot slot) {
+    private ItemStack renderSlot(OfflinePlayer player, GuiContext context, Map<String, String> placeholders, MenuSlot slot) {
         boolean locked = "upgrade".equalsIgnoreCase(slot.id()) && !context.upgradeUnlocked();
         var spec = locked && slot.lockedItem() != null ? slot.lockedItem() : slot.item();
         List<String> lore = locked && slot.lockedItem() != null ? slot.lockedLore() : slot.lore();
-        return spec.build(eco, placeholders, expandLore(player, lore));
+        return spec.build(eco, placeholders, expandLore(player, context.account(), lore));
     }
 
     private void fillTransactions(Inventory inventory, MenuTemplate template, List<BankTransaction> transactions) {
@@ -153,18 +189,19 @@ public final class BankGui implements Listener {
         }
     }
 
-    private void fillUpgradeCosts(Player player, Inventory inventory, MenuTemplate template) {
+    private void fillUpgradeCosts(Subject subject, Inventory inventory, MenuTemplate template) {
         List<Integer> slots = template.contentSlots();
         if (slots.isEmpty()) {
             return;
         }
-        List<ItemRequirement> requirements = bankService.nextUpgradeItemRequirements(player);
+        List<ItemRequirement> requirements = bankService.nextUpgradeItemRequirements(subject.account());
         ConfigurationSection text = template.config().getConfigurationSection("cost-item");
         for (int i = 0; i < slots.size() && i < requirements.size(); i++) {
-            inventory.setItem(slots.get(i), costIcon(player, text, requirements.get(i)));
+            inventory.setItem(slots.get(i), costIcon(subject.player().getPlayer(), text, requirements.get(i)));
         }
     }
 
+    // player: whose items count; null while they are offline
     private ItemStack costIcon(Player player, ConfigurationSection text, ItemRequirement requirement) {
         String id = requirement.type() == RequirementType.VANILLA
                 ? requirement.material().name()
@@ -177,7 +214,7 @@ public final class BankGui implements Listener {
             icon = new ItemStack(fallback);
         }
         icon.setAmount(Math.max(1, Math.min(64, requirement.amount())));
-        int held = bankService.heldItemCount(player, requirement);
+        int held = player == null ? 0 : bankService.heldItemCount(player, requirement);
         boolean enough = held >= requirement.amount();
         ItemMeta meta = icon.getItemMeta();
         if (meta != null) {
@@ -191,7 +228,9 @@ public final class BankGui implements Listener {
                 meta.displayName(Text.item(placeholders(text.getString("unresolved-name"), values)));
                 lore.addAll(Text.items(placeholders(text.getStringList("unresolved-lore"), values)));
             }
-            lore.addAll(Text.items(placeholders(text.getStringList(enough ? "lore-enough" : "lore-missing"), values)));
+            if (player != null) {
+                lore.addAll(Text.items(placeholders(text.getStringList(enough ? "lore-enough" : "lore-missing"), values)));
+            }
             meta.lore(lore);
             meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
             icon.setItemMeta(meta);
@@ -223,6 +262,12 @@ public final class BankGui implements Listener {
         }
         List<MenuEffect> effects = event.isRightClick() && !slot.rightClick().isEmpty()
                 ? slot.rightClick() : slot.leftClick();
+        if (holder.viewed() != null) {
+            for (MenuEffect effect : effects) {
+                dispatchView(player, holder.viewed(), effect);
+            }
+            return;
+        }
         for (MenuEffect effect : effects) {
             dispatch(player, holder.menuId(), effect);
         }
@@ -247,6 +292,21 @@ public final class BankGui implements Listener {
             }
         }
         return false;
+    }
+
+    // the only effects of a menu that shows someone else's bank; nothing here reaches a bank action
+    private void dispatchView(Player staff, OfflinePlayer target, MenuEffect effect) {
+        if (!staff.hasPermission("royalbank.admin")) {
+            staff.closeInventory();
+            return;
+        }
+        switch (effect.id().toLowerCase(Locale.ROOT)) {
+            case "open_menu" -> openView(staff, effect.argString("menu", MenuManager.MAIN), target);
+            case "upgrade" -> openView(staff, MenuManager.CONFIRM_UPGRADE, target);
+            case "close_inventory", "close" -> staff.closeInventory();
+            case "play_sound" -> dispatch(staff, "", effect);
+            default -> messages.send(staff, "admin.view.look-only", "player", String.valueOf(target.getName()));
+        }
     }
 
     private void dispatch(Player player, String menuId, MenuEffect effect) {
@@ -383,7 +443,9 @@ public final class BankGui implements Listener {
             playSound(menus.get(menuId), player, result.success() ? "sounds.success" : "sounds.fail");
             // next tick: a result that needed no database work arrives inside the click itself
             Bukkit.getScheduler().runTask(plugin, () -> {
-                if (player.isOnline()) {
+                // staff may have opened someone else's bank meanwhile
+                if (player.isOnline() && !(player.getOpenInventory().getTopInventory().getHolder() instanceof BankHolder holder
+                        && holder.viewed() != null)) {
                     openMain(player);
                 }
             });
@@ -391,11 +453,11 @@ public final class BankGui implements Listener {
     }
 
     // a %upgrade_info% line becomes one line per upgrade-description line
-    private List<String> expandLore(Player player, List<String> lore) {
+    private List<String> expandLore(OfflinePlayer player, BankAccount account, List<String> lore) {
         List<String> out = new ArrayList<>();
         for (String line : lore) {
             if (line.contains("%upgrade_info%")) {
-                for (String upgradeLine : bankService.describeNextUpgrade(player)) {
+                for (String upgradeLine : bankService.describeNextUpgrade(player, account)) {
                     out.add(line.replace("%upgrade_info%", upgradeLine));
                 }
             } else {
@@ -405,14 +467,14 @@ public final class BankGui implements Listener {
         return out;
     }
 
-    private Map<String, String> placeholders(Player player, GuiContext context) {
+    private Map<String, String> placeholders(OfflinePlayer player, GuiContext context) {
         BankAccount account = context.account();
         BankLevel level = context.level();
         double purse = context.purse();
         double bankSpace = Math.max(0.0, level.maxBalance() - account.balance());
 
         Map<String, String> map = new LinkedHashMap<>();
-        map.put("player", player.getName());
+        map.put("player", String.valueOf(player.getName()));
         map.put("balance", bankService.money(account.balance()));
         map.put("max_balance", bankService.money(level.maxBalance()));
         map.put("bank_space", bankService.money(bankSpace));
@@ -423,7 +485,7 @@ public final class BankGui implements Listener {
         map.put("account_level", String.valueOf(level.level()));
         map.put("account_name", level.name());
         map.put("next_interest", bankService.money(bankService.nextInterest(player, account, level)));
-        map.put("interest_time", bankService.getInterestTimeRemaining(player));
+        map.put("interest_time", bankService.getInterestTimeRemaining(account));
         map.put("max_interest", bankService.money(level.maxInterest()));
         map.put("upgrade_unlock_balance", bankService.money(bankService.getUpgradeUnlockCombinedBalance()));
         map.put("combined_balance", bankService.money(account.balance() + purse));
@@ -465,11 +527,11 @@ public final class BankGui implements Listener {
         return out;
     }
 
-    private GuiContext context(Player player) {
-        BankAccount account = bankService.getAccount(player);
+    private GuiContext context(Subject subject) {
+        BankAccount account = subject.account();
         BankLevel level = bankService.getEffectiveLevel(account.level());
-        double purse = bankService.getWalletBalance(player);
-        boolean upgradeUnlocked = bankService.hasUpgradeUnlocked(player);
+        double purse = bankService.getWalletBalance(subject.player());
+        boolean upgradeUnlocked = bankService.upgradeUnlocked(subject.player(), account);
         return new GuiContext(account, level, purse, upgradeUnlocked);
     }
 
@@ -504,7 +566,12 @@ public final class BankGui implements Listener {
     private record GuiContext(BankAccount account, BankLevel level, double purse, boolean upgradeUnlocked) {
     }
 
-    private record BankHolder(String menuId) implements InventoryHolder {
+    // whose bank a menu shows
+    private record Subject(OfflinePlayer player, BankAccount account, boolean viewOnly) {
+    }
+
+    // viewed: the player staff are looking at; null in a player's own bank
+    private record BankHolder(String menuId, OfflinePlayer viewed) implements InventoryHolder {
         @Override
         public Inventory getInventory() {
             return null;

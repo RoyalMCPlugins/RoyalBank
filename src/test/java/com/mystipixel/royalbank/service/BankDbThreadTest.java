@@ -333,20 +333,20 @@ class BankDbThreadTest {
     void aFailedActionStillFreesThePlayer() {
         Player steve = player("Steve", 0.0, 1_000.0);
         databaseDown.set(true);
-        assertEquals("deposit.refunded", run(service.deposit(steve, 100.0)).key());
+        assertEquals("account.unavailable", run(service.deposit(steve, 100.0)).key());
         databaseDown.set(false);
         assertTrue(run(service.deposit(steve, 100.0)).success());
     }
 
     @Test
-    void aDepositTheDatabaseCannotSaveIsRefunded() {
+    void aDepositWithoutADatabaseNeverTouchesThePurse() {
         Player steve = player("Steve", 50.0, 1_000.0);
         databaseDown.set(true);
 
         OperationResult result = run(service.deposit(steve, 300.0));
 
         databaseDown.set(false);
-        assertEquals("deposit.refunded", result.key());
+        assertEquals("account.unavailable", result.key());
         assertEquals(1_000.0, purses.get(steve.getUniqueId()), 1e-9);
         assertEquals(50.0, stored(steve).balance(), 1e-9);
         assertEquals(List.of(), reported);

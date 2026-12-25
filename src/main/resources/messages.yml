@@ -45,8 +45,10 @@ admin:
     - "&7/bank admin setlevel <player> <level>"
     - "&7/bank admin reset <player> [confirm]"
     - "&7/bank admin transactions <player> [page] [type]"
+    - "&7/bank admin view <player>"
     - "&7/bank admin backup"
     - "&7/bank admin flags [clear]"
+    - "&7/bank admin payments [id] [bank|close]"
   usage:
     setbalance: "&cUsage: /bank admin setbalance <player> <amount>"
     addbalance: "&cUsage: /bank admin addbalance <player> <amount>"
@@ -74,6 +76,33 @@ admin:
   flags-line: "&c• &e{player} &7- {reason} &8({minutes}m ago)"
   # /bank admin reset asks players (not the console) to repeat the command with "confirm".
   reset-confirm: "&eThis empties {player}'s bank (&f{balance}&e) and resets its level. Type &f/bank admin reset {player} confirm"
+  # /bank admin view shows a player's bank menus without letting staff change anything.
+  view:
+    opened: "&eYou are looking at {player}'s bank. Nothing you click changes it."
+    # Added to the title of each menu.
+    title-suffix: " &8({player})"
+    look-only: "&eThis is {player}'s bank, so you can only look."
+    player-only: "&cOnly players can open a bank menu. Use /bank admin balance or /bank admin transactions."
+  # /bank admin payments: money that was on its way between a purse and the bank when something went wrong and
+  # that RoyalBank could not settle by itself.
+  payments:
+    waiting: "&c{count} unfinished bank payment(s) need a look: &f/bank admin payments"
+    header: "&eUnfinished payments ({count}):"
+    # {purse} is the purse now. If nothing else changed it, {purse_missing} means the money is missing and
+    # {purse_complete} means the player has it.
+    line: "&f{id} &e{player} &7{type} &f{amount} &8({minutes}m ago) &7Purse now &f{purse}&7. Missing at &f{purse_missing}&7, fine at &f{purse_complete}"
+    # An upgrade that was saved, while nobody knows whether its items were taken. On a server with profiles the
+    # player has to be on the profile that was upgraded when the level goes back.
+    line-items: "&f{id} &e{player} &7upgrade for &f{amount} &8({minutes}m ago) &7Were its items taken? &fclose&7 = yes, &fbank&7 = no: the level of the profile in use goes back and the money goes into the bank"
+    line-other-server: "&8  Another server started this one. Decide only when that server is stopped for good."
+    usage: "&7/bank admin payments <id> bank &8= put the money into the bank&7, /bank admin payments <id> close &8= nothing is missing"
+    empty: "&aNo unfinished payments."
+    returned: "&aPut {amount} &ainto {player}'s bank."
+    closed: "&aClosed the payment of {amount} &afor {player}. No money was moved."
+    gone: "&cNo unfinished payment starts with that id, or it was finished meanwhile."
+    other-server: "&cAnother server is still working on this payment. It settles it or hands it to staff at its next start."
+    level-changed: "&cThe bank level has changed since that upgrade, so it cannot go back. Close the payment and correct the account by hand."
+    not-saved: "&cThe database did not answer; please try again."
   # Results of the admin balance, level and reset commands.
   result:
     invalid-amount: "&cInvalid balance amount."
@@ -95,6 +124,16 @@ admin:
 amount:
   too-small: "&cAmount must be at least {minimum}."
   invalid: "&cThat is not a safe valid number. Minimum: {minimum}. &7Tip: use k/m/b/t, e.g. &f5m&7 = 5,000,000."
+
+# Payments between purse and bank that could not be finished at once.
+payment:
+  pending: "&eThe bank did not answer. Your {amount} &eis safe and is put right within a minute or so."
+  held: "&cYour payment of {amount} &cneeds staff attention. Please contact an admin."
+
+# config.yml's death-loss.
+death-loss:
+  lost: "&cYou died and lost &f{amount}&c from your purse. Money in the bank is safe."
+  protected: "&aYou died, but your protection item saved &f{amount}&a."
 
 deposit:
   usage: "&cUsage: /bank deposit <amount|all|half|25%>"
@@ -153,6 +192,8 @@ upgrade:
   not-enough-money: "&cYou need {cost} &cto upgrade."
   missing-items: "&cMissing upgrade items: &f{items}"
   failed: "&cUpgrade payment failed: {reason}"
+  # An earlier upgrade of this account was saved, but its items are not settled yet.
+  earlier-unfinished: "&cThe last upgrade of this account is not finished yet, so your money was refunded. If this stays, ask staff to look at /bank admin payments."
   refunded: "&cUpgrade could not be saved. Your money was refunded; please try again."
   needs-staff: "&cUpgrade could not be saved and your payment needs staff attention. Please contact an admin."
   success: "&aYour bank was upgraded to &e{level_name}&a!"
@@ -265,6 +306,8 @@ notes:
   interest-to-purse: "Daily interest to purse"
   # The interest could not be paid to the purse, so the claim was undone.
   interest-reverted: "Daily interest to purse not paid"
+  # Money from a payment that was not finished when the server stopped.
+  recovered: "Unfinished payment put into the bank"
   # Wraps every admin note below. {staff} is who ran the command.
   admin-by: "{note} by {staff}"
   admin-set-balance: "Admin set balance"

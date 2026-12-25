@@ -39,6 +39,9 @@ permissions:
   royalbank.top:
     description: See /bank top, when the leaderboard is enabled.
     default: true
+  royalbank.deathloss.bypass:
+    description: Never lose money from the purse on death, when death-loss is enabled.
+    default: false
   royalbank.admin:
     default: op
   royalbank.alerts:

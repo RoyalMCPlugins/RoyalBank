@@ -99,6 +99,7 @@ class BankServiceAuditTest {
 
     private Player player(String name, double bankBalance) {
         Player player = mock(Player.class);
+        when(player.isOnline()).thenReturn(true);
         UUID uuid = UUID.randomUUID();
         when(player.getUniqueId()).thenReturn(uuid);
         when(player.getName()).thenReturn(name);

@@ -3,6 +3,7 @@ package com.mystipixel.royalbank.command;
 import com.mystipixel.royalbank.RoyalBankPlugin;
 import com.mystipixel.royalbank.config.LevelManager;
 import com.mystipixel.royalbank.data.BankTransaction;
+import com.mystipixel.royalbank.data.Payment;
 import com.mystipixel.royalbank.gui.BankGui;
 import com.mystipixel.royalbank.message.MessageManager;
 import com.mystipixel.royalbank.security.AbuseMonitor;
@@ -163,6 +164,8 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             case "transactions" -> handleAdminTransactions(sender, args);
             case "backup" -> handleAdminBackup(sender);
             case "flags" -> handleAdminFlags(sender, args);
+            case "view" -> handleAdminView(sender, args);
+            case "payments" -> handleAdminPayments(sender, args);
             default -> sendAdminUsage(sender);
         }
         return true;
@@ -440,6 +443,83 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         }
     }
 
+    private void handleAdminView(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player staff)) {
+            messages.send(sender, "admin.view.player-only");
+            return;
+        }
+        OfflinePlayer target = target(sender, args, 2, () -> handleAdminView(sender, args));
+        if (target != null) {
+            bankGui.openView(staff, target);
+        }
+    }
+
+    // payments that stopped half way: a list, or staff's decision about one of them
+    private void handleAdminPayments(CommandSender sender, String[] args) {
+        bankService.unfinishedPayments().whenComplete((payments, failure) -> {
+            if (failure != null) {
+                messages.send(sender, "admin.payments.not-saved");
+                return;
+            }
+            if (args.length < 3) {
+                listPayments(sender, payments);
+                return;
+            }
+            List<Payment> matching = payments.stream()
+                    .filter(payment -> payment.id().toString().startsWith(args[2].toLowerCase(Locale.ROOT))).toList();
+            if (matching.size() != 1) {
+                messages.send(sender, "admin.payments.gone");
+                return;
+            }
+            String decision = args.length < 4 ? "" : args[3].toLowerCase(Locale.ROOT);
+            if (!decision.equals("bank") && !decision.equals("close")) {
+                messages.send(sender, "admin.payments.usage");
+                return;
+            }
+            reply(sender, bankService.finishPayment(matching.getFirst(), decision.equals("bank"), sender.getName()));
+        });
+    }
+
+    private void listPayments(CommandSender sender, List<Payment> payments) {
+        if (payments.isEmpty()) {
+            messages.send(sender, "admin.payments.empty");
+            return;
+        }
+        messages.send(sender, "admin.payments.header", "count", String.valueOf(payments.size()));
+        long now = Instant.now().getEpochSecond();
+        for (Payment payment : payments) {
+            if (payment.state().items()) {
+                messages.send(sender, "admin.payments.line-items",
+                        "id", payment.id().toString().substring(0, 8),
+                        "player", payment.playerName(),
+                        "amount", bankService.money(payment.amount()),
+                        "minutes", String.valueOf(Math.max(0L, (now - payment.createdAt()) / 60L)));
+                noteOtherServer(sender, payment);
+                continue;
+            }
+            double before = payment.purseBefore();
+            // the purse if this payment is all that happened to it and the money is missing, and if it is not
+            double missing = payment.kind().fromPurse() ? before - payment.amount() : before;
+            messages.send(sender, "admin.payments.line",
+                    "id", payment.id().toString().substring(0, 8),
+                    "player", payment.playerName(),
+                    "type", payment.kind().name(),
+                    "amount", bankService.money(payment.amount()),
+                    "minutes", String.valueOf(Math.max(0L, (now - payment.createdAt()) / 60L)),
+                    "purse", bankService.purseOf(payment).map(bankService::money).orElse("?"),
+                    "purse_missing", bankService.money(missing),
+                    "purse_complete", bankService.money(missing + payment.amount()));
+            noteOtherServer(sender, payment);
+        }
+        messages.send(sender, "admin.payments.usage");
+    }
+
+    private void noteOtherServer(CommandSender sender, Payment payment) {
+        if (bankService.runsElsewhere(payment)) {
+            messages.send(sender, "admin.payments.line-other-server");
+        }
+    }
+
     private void handleAdminFlags(CommandSender sender, String[] args) {
         if (bankService.usesExternalAudit()) {
             messages.send(sender, "admin.flags-external");
@@ -591,7 +671,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             return filter(options, args[0]);
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("admin") && sender.hasPermission("royalbank.admin")) {
-            return filter(Arrays.asList("balance", "setbalance", "addbalance", "removebalance", "setlevel", "reset", "transactions", "backup", "flags"), args[1]);
+            return filter(Arrays.asList("balance", "setbalance", "addbalance", "removebalance", "setlevel", "reset", "transactions", "view", "backup", "flags", "payments"), args[1]);
         }
         if (args.length == 3 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("flags") && sender.hasPermission("royalbank.admin")) {
             return filter(Collections.singletonList("clear"), args[2]);

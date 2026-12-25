@@ -5,6 +5,7 @@ import com.mystipixel.royalbank.config.InterestTranche;
 import com.mystipixel.royalbank.config.LevelManager;
 import com.mystipixel.royalbank.data.BankAccount;
 import com.mystipixel.royalbank.data.BankDatabase;
+import com.mystipixel.royalbank.data.Payment;
 import com.mystipixel.royalbank.hooks.VaultHook;
 import com.mystipixel.royalbank.message.MessageManager;
 import com.mystipixel.royalbank.message.TestMessages;
@@ -374,6 +375,52 @@ abstract class TwoServerScenarios {
         assertEquals(2, stored.level());
         assertEquals(5_100.0, stored.balance(), 1e-9, "the deposit made on B is kept");
         assertEquals(10_000.0 - 5_000.0 - GOLD.upgradeMoneyCost(), wallets.get(steve.getUniqueId()), 1e-9);
+    }
+
+    @Test
+    void anUpgradeWithItemsIsUndoneOrDecidedOnce() throws Exception {
+        assertTrue(a.database.beat("A", "run-a", true));
+        assertTrue(b.database.beat("B", "run-b", true));
+        assertTrue(a.database.beat("A", "run-a", false));
+        assertFalse(a.database.beat("B", "other", false), "B's id is taken");
+        assertTrue(a.database.sharedWithOthers("A", 7));
+        assertTrue(a.database.serverSeenWithin("B", 60));
+
+        UUID account = UUID.randomUUID();
+        BankDatabase.NewAccount key = new BankDatabase.NewAccount(account, "Steve", 1, false);
+        for (boolean undo : List.of(true, false)) {
+            Payment payment = new Payment(UUID.randomUUID(), "A", account, account, "Steve", Payment.Kind.UPGRADE,
+                    Payment.State.OPEN, 100.0, 500.0, "Coins", 1L).withLevels(1, 2);
+            Payment second = new Payment(UUID.randomUUID(), "B", account, account, "Steve", Payment.Kind.UPGRADE,
+                    Payment.State.OPEN, 100.0, 500.0, "Coins", 2L);
+            a.database.openPayment(payment);
+            b.database.openPayment(second);
+            BankDatabase.CoopRule<Boolean> up = (current, depositors, seq) ->
+                    BankDatabase.Change.write(current.withLevel(2), List.of(), true);
+            assertTrue(a.database.settlePayment(payment.id(), key, up).change().written());
+            assertFalse(b.database.settlePayment(second.id(), key, up).change().written(), "the first may still go back");
+            assertFalse(a.database.cancelPayment(payment.id(), key).open(), "it was saved");
+            b.database.closePayment(second.id());
+            Payment items = b.database.openPayments().getFirst();
+            assertEquals(payment.withState(Payment.State.ITEMS), items);
+            if (undo) {
+                assertTrue(a.database.undoUpgrade(payment.id(), key,
+                        current -> BankDatabase.Change.write(current.withLevel(1), List.of(), true)).change().written());
+                assertNull(a.database.undoUpgrade(payment.id(), key, current -> {
+                    throw new AssertionError("undone already");
+                }).change());
+                a.database.closePayment(payment.id());
+            } else {
+                assertTrue(b.database.decidePaymentClosed(items));
+                assertFalse(b.database.decidePaymentClosed(items));
+                assertTrue(a.database.undoUpgrade(payment.id(), key, current -> {
+                    throw new AssertionError("staff decided");
+                }).byStaff());
+            }
+            assertEquals(List.of(), a.database.openPayments());
+            assertEquals(undo ? 1 : 2, a.database.getAccount(account).orElseThrow().level());
+        }
+        a.database.prunePaymentRecords();
     }
 
     @Test

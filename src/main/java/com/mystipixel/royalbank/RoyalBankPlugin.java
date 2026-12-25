@@ -3,6 +3,7 @@ package com.mystipixel.royalbank;
 import com.mystipixel.royalbank.command.BankCommand;
 import com.mystipixel.royalbank.service.BalanceRefresher;
 import com.mystipixel.royalbank.service.BankService;
+import com.mystipixel.royalbank.service.DeathLoss;
 import com.mystipixel.royalbank.service.Leaderboard;
 import com.mystipixel.royalbank.config.ConfigValidator;
 import com.mystipixel.royalbank.config.LevelManager;
@@ -18,6 +19,7 @@ import com.mystipixel.royalcommon.config.ConfigFile;
 import com.mystipixel.royalcommon.config.MissingKeys;
 import com.mystipixel.royalcommon.storage.DbExecutor;
 import com.mystipixel.royalcommon.storage.MainQueue;
+import com.mystipixel.royalcommon.storage.ServerId;
 import com.mystipixel.royalcommon.util.Startup;
 import net.milkbowl.vault.economy.Economy;
 import org.bstats.bukkit.Metrics;
@@ -31,10 +33,14 @@ import org.bukkit.event.server.ServiceRegisterEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 public final class RoyalBankPlugin extends JavaPlugin {
 
@@ -42,9 +48,11 @@ public final class RoyalBankPlugin extends JavaPlugin {
     private static final int BSTATS_PLUGIN_ID = 31375;
     // longer than storage.mysql.lock-wait-seconds, so a statement waiting for a row lock can still end by itself
     private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(15);
+    private static final long TICKS_PER_DAY = 20L * 60 * 60 * 24;
     private ConfigFile config;
     private VaultHook vaultHook;
     private BankDatabase database;
+    private DeathLoss deathLoss;
     private LevelManager levelManager;
     private BankService bankService;
     private MainQueue mainQueue;
@@ -149,9 +157,13 @@ public final class RoyalBankPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(textInput, this);
         this.bankGui = new BankGui(this, bankService, textInput);
         new ConfigValidator(this, levelManager, vaultHook).validate();
-        pruneTransactionsIfEnabled();
-        bankService.pruneTransferNotices();
+        checkUnfinishedPayments();
+        getServer().getScheduler().runTaskTimer(this, bankService::retryPayments, 20L * 10, 20L * 10);
+        cleanUp();
+        getServer().getScheduler().runTaskTimer(this, this::cleanUp, TICKS_PER_DAY, TICKS_PER_DAY);
         this.leaderboard = new Leaderboard(this, database, dbExecutor);
+        this.deathLoss = new DeathLoss(this, vaultHook, messageManager, levelManager, bankService);
+        getServer().getPluginManager().registerEvents(deathLoss, this);
         startTimers();
 
         BankCommand bankCommand = new BankCommand(this, bankService, levelManager, bankGui, leaderboard);
@@ -222,6 +234,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
             return;
         }
         leaderboard.start();
+        deathLoss.reload();
         if (interestTimer != null) {
             interestTimer.cancel();
             interestTimer = null;
@@ -243,10 +256,14 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
         if (bankService != null) {
             bankService.close();
+            bankService.retryPayments();
         }
         if (dbExecutor != null) {
             // actions in flight still finish, including a payout or a put-back that follows their transaction
             mainQueue.finish(dbExecutor, SHUTDOWN_TIMEOUT);
+        }
+        if (bankService != null) {
+            bankService.logUnansweredPayments();
         }
         if (textInput != null) {
             textInput.shutdown();
@@ -260,14 +277,45 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
     }
 
+    // one tick in, so every economy plugin is up and nobody has joined yet
+    private void checkUnfinishedPayments() {
+        String serverId;
+        long lastAlive;
+        try {
+            serverId = ServerId.resolve(null, getDataFolder().toPath());
+            lastAlive = Files.getLastModifiedTime(getDataFolder().toPath().resolve(ServerId.FILE_NAME)).to(TimeUnit.SECONDS);
+        } catch (IOException | IllegalArgumentException exception) {
+            getLogger().log(Level.WARNING, "Could not read " + ServerId.FILE_NAME + "; payments an earlier crash left"
+                    + " unfinished are not looked at. See /bank admin payments.", exception);
+            return;
+        }
+        boolean mysql = database.type() == BankDatabase.Type.MYSQL;
+        long wait = mysql ? 20L * 60 : 1L;
+        // the file's time tells the next start when this server last ran
+        File heartbeat = new File(getDataFolder(), ServerId.FILE_NAME);
+        getServer().getScheduler().runTaskTimer(this, () -> heartbeat.setLastModified(System.currentTimeMillis()), 1L, 20L);
+        getServer().getScheduler().runTask(this, () -> bankService.checkUnfinishedPayments(serverId, lastAlive,
+                work -> getServer().getScheduler().runTaskLater(this, work, wait)));
+        if (mysql) {
+            getServer().getScheduler().runTaskTimer(this, bankService::beat, 2L, 20L * 10);
+        }
+    }
+
+    private void cleanUp() {
+        pruneTransactionsIfEnabled();
+        bankService.pruneTransferNotices();
+    }
+
     private void setupAuditSink() {
         if (getServer().getPluginManager().getPlugin("EconGuard") == null) {
+            bankService.keepFlags();
             return;
         }
         EconGuardAuditSink sink = new EconGuardAuditSink(getLogger());
         if (!sink.isBound()) {
             getLogger().warning("EconGuard is installed but has no record(...) bridge this RoyalBank version knows"
                     + " (update EconGuard); using RoyalBank's built-in anti-abuse instead.");
+            bankService.keepFlags();
             return;
         }
         bankService.setAuditSink(sink);

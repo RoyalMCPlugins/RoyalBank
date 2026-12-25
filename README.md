@@ -8,8 +8,7 @@ Part of a suite with [RoyalAuctions](https://github.com/RoyalMCPlugins/RoyalAuct
 
 ## Requirements
 
-- Paper 26.2 or newer (Java 25)
-- Java 21 (build target)
+- Paper 26.2 or newer, which needs Java 25
 - Vault
 - A Vault-compatible economy plugin
 - Optional: EcoItems or another PDC-tagged custom item plugin
@@ -19,12 +18,11 @@ Part of a suite with [RoyalAuctions](https://github.com/RoyalMCPlugins/RoyalAuct
 
 ## Install
 
-1. Build or download `RoyalBank.jar`.
-2. Put the shaded jar in your server `plugins/` folder.
-3. Do not install `original-RoyalBank.jar`.
-4. Restart the server.
-5. Edit generated files under `plugins/RoyalBank/`.
-6. Run `/bank reload` after config/message/GUI edits.
+1. Download `RoyalBank.jar`.
+2. Put it in your server's `plugins/` folder, together with Vault and an economy plugin.
+3. Restart the server.
+4. Edit the generated files under `plugins/RoyalBank/`.
+5. Run `/bank reload` after config/message/GUI edits.
 
 ## Commands
 
@@ -54,8 +52,10 @@ Admin commands:
 /bank admin setlevel <player> <level>
 /bank admin reset <player> [confirm]
 /bank admin transactions <player> [page] [type]
+/bank admin view <player>
 /bank admin backup
 /bank admin flags [clear]
+/bank admin payments [id] [bank|close]
 ```
 
 ## Permissions
@@ -68,6 +68,7 @@ royalbank.upgrade   default: true
 royalbank.transfer  default: true
 royalbank.top       default: true
 royalbank.interest.<name>   higher interest, see interest.permission-multipliers
+royalbank.deathloss.bypass  default: false, never loses money on death
 royalbank.admin     default: op
 royalbank.alerts    default: op
 ```
@@ -95,7 +96,17 @@ and names the file and line. New settings from an update are added to `config.ym
 after a backup (`config.yml.bak-<time>`); nothing is ever added under `levels`. A broken `messages.yml` or menu
 file runs on the default texts until it is fixed.
 
+Several servers can share one MySQL database. Each needs its own `plugins/RoyalBank/server-id.txt`, which RoyalBank
+creates; when you copy a server folder, delete that file from the copy. Update all of these servers together.
+
 `storage.type` is `SQLITE`, `MYSQL` or `MARIADB`; anything else is an error.
+
+## Losing money on death
+
+`death-loss.enabled: true` makes dying cost a share of the purse, while money in the bank stays safe. It is off by
+default. `percent`, `safe-amount` and `max-loss` set how much; `disabled-worlds`, `protection-items` and the permission
+`royalbank.deathloss.bypass` set who is spared. Run `/bank reload` after a change. If another plugin already takes money
+on death, use only one of them.
 
 ## Upgrade item requirements
 
