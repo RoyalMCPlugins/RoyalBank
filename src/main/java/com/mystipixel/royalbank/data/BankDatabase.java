@@ -121,13 +121,14 @@ public final class BankDatabase {
     }
 
     /**
-     * The answer of {@link #settlePayment}, {@link #cancelPayment} and {@link #changeWithPayment}.
+     * The answer of {@link #settlePayment}, {@link #cancelPayment}, {@link #undoUpgrade} and {@link #decidePayment}.
      *
-     * @param open whether the payment was (still) recorded; for the first two, false means it was settled before
+     * @param open whether the payment was still there to be worked on
+     * @param byStaff not open because staff decided about it
      * @param account the account as it is stored now
      * @param change what the rule decided; null when the payment was not open or was cancelled
      */
-    public record Settlement<R>(boolean open, BankAccount account, Change<R> change) {
+    public record Settlement<R>(boolean open, boolean byStaff, BankAccount account, Change<R> change) {
     }
 
     private final JavaPlugin plugin;
@@ -336,7 +337,15 @@ public final class BankDatabase {
                     + " server VARCHAR(64) NOT NULL, account VARCHAR(36) NOT NULL, player VARCHAR(36) NOT NULL,"
                     + " player_name VARCHAR(32) NOT NULL, kind VARCHAR(16) NOT NULL, state VARCHAR(16) NOT NULL,"
                     + " amount DOUBLE NOT NULL, purse_before DOUBLE NOT NULL, economy VARCHAR(64) NOT NULL,"
-                    + " created_at BIGINT NOT NULL)");
+                    + " created_at BIGINT NOT NULL, level_from INTEGER NOT NULL DEFAULT 0, level_to INTEGER NOT NULL DEFAULT 0)");
+            // the table without them only exists where a development build has run
+            for (String column : List.of("level_from", "level_to")) {
+                if (!hasColumn(connection, "bank_payments", column)) {
+                    statement.executeUpdate("ALTER TABLE bank_payments ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0");
+                }
+            }
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_servers (id VARCHAR(64) PRIMARY KEY,"
+                    + " run VARCHAR(36) NOT NULL, last_seen BIGINT NOT NULL)");
             statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_flags (uuid VARCHAR(36) PRIMARY KEY,"
                     + " username VARCHAR(32) NOT NULL, reason VARCHAR(255) NOT NULL, created_at BIGINT NOT NULL)");
         }
@@ -351,7 +360,8 @@ public final class BankDatabase {
 
     private static void insertPayment(Connection connection, Payment payment) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("INSERT INTO bank_payments (id, server, account, player,"
-                + " player_name, kind, state, amount, purse_before, economy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                + " player_name, kind, state, amount, purse_before, economy, created_at, level_from, level_to)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             statement.setString(1, payment.id().toString());
             statement.setString(2, payment.server());
             statement.setString(3, payment.account().toString());
@@ -363,6 +373,8 @@ public final class BankDatabase {
             statement.setDouble(9, payment.purseBefore());
             statement.setString(10, payment.economy());
             statement.setLong(11, payment.createdAt());
+            statement.setInt(12, payment.levelFrom());
+            statement.setInt(13, payment.levelTo());
             statement.executeUpdate();
         }
     }
@@ -387,36 +399,44 @@ public final class BankDatabase {
         }
     }
 
-    private static boolean lockPayment(Tx tx, UUID id) throws SQLException {
+    private static Optional<Payment> lockPayment(Tx tx, UUID id) throws SQLException {
         try (PreparedStatement statement = tx.connection().prepareStatement(
-                "SELECT id FROM bank_payments WHERE id = ?" + tx.dialect().forUpdate())) {
+                "SELECT * FROM bank_payments WHERE id = ?" + tx.dialect().forUpdate())) {
             statement.setString(1, id.toString());
             try (ResultSet row = statement.executeQuery()) {
-                return row.next();
+                return row.next() ? Optional.of(payment(row)) : Optional.empty();
             }
         }
     }
 
+    // staff's decision stays as it is
     private static void markPayment(Connection connection, UUID id, Payment.State state) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("UPDATE bank_payments SET state = ? WHERE id = ?")) {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "UPDATE bank_payments SET state = ? WHERE id = ? AND state <> 'SETTLED'")) {
             statement.setString(1, state.name());
             statement.setString(2, id.toString());
             statement.executeUpdate();
         }
     }
 
+    private static Payment payment(ResultSet row) throws SQLException {
+        return new Payment(UUID.fromString(row.getString("id")), row.getString("server"),
+                UUID.fromString(row.getString("account")), UUID.fromString(row.getString("player")),
+                row.getString("player_name"), Payment.Kind.valueOf(row.getString("kind")),
+                Payment.State.valueOf(row.getString("state")), row.getDouble("amount"),
+                row.getDouble("purse_before"), row.getString("economy"), row.getLong("created_at"),
+                row.getInt("level_from"), row.getInt("level_to"));
+    }
+
     /** Every payment that is not finished, oldest first; the ones running right now included. */
     public List<Payment> openPayments() throws SQLException {
         List<Payment> payments = new ArrayList<>();
         try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement("SELECT * FROM bank_payments ORDER BY created_at, id");
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT * FROM bank_payments WHERE state <> 'SETTLED' ORDER BY created_at, id");
              ResultSet row = statement.executeQuery()) {
             while (row.next()) {
-                payments.add(new Payment(UUID.fromString(row.getString("id")), row.getString("server"),
-                        UUID.fromString(row.getString("account")), UUID.fromString(row.getString("player")),
-                        row.getString("player_name"), Payment.Kind.valueOf(row.getString("kind")),
-                        Payment.State.valueOf(row.getString("state")), row.getDouble("amount"),
-                        row.getDouble("purse_before"), row.getString("economy"), row.getLong("created_at")));
+                payments.add(payment(row));
             }
         }
         return payments;
@@ -424,52 +444,183 @@ public final class BankDatabase {
 
     /**
      * Closes the payment and writes what the rule decides in one transaction, at most once: a payment that is no
-     * longer recorded changes nothing. When the rule turns it down the payment stays, marked for a refund.
+     * longer recorded changes nothing. When the rule turns it down the payment stays, marked for a refund. An
+     * upgrade that also costs items stays as well, marked ITEMS, until they are taken; the account gets no other
+     * upgrade before that, because this one may still have to be taken back.
      */
     public <R> Settlement<R> settlePayment(UUID id, NewAccount key, CoopRule<R> rule) throws SQLException {
         return db.inTransaction(tx -> {
             BankAccount current = lockOrCreate(tx, key);
-            if (!lockPayment(tx, id)) {
-                return new Settlement<>(false, current, null);
+            Optional<Payment> row = lockPayment(tx, id);
+            if (row.isEmpty() || row.get().state() == Payment.State.SETTLED) {
+                return new Settlement<>(false, row.isPresent(), current, null);
             }
-            Change<R> change = apply(tx, decide(tx, key, current, rule));
+            Payment payment = row.get();
+            Change<R> change = payment.kind().upgrade() && upgradeWaits(tx, key.uuid())
+                    ? Change.none(null) : apply(tx, decide(tx, key, current, rule));
             if (!change.written()) {
                 markPayment(tx.connection(), id, Payment.State.REFUND);
-                return new Settlement<>(true, current, change);
+                return new Settlement<>(true, false, current, change);
             }
-            deletePayment(tx.connection(), id);
-            return new Settlement<>(true, change.account(), change);
+            if (payment.levelTo() > 0) {
+                markPayment(tx.connection(), id, Payment.State.ITEMS);
+            } else {
+                deletePayment(tx.connection(), id);
+            }
+            return new Settlement<>(true, false, change.account(), change);
         });
+    }
+
+    private static boolean upgradeWaits(Tx tx, UUID account) throws SQLException {
+        try (PreparedStatement statement = tx.connection().prepareStatement(
+                "SELECT 1 FROM bank_payments WHERE account = ? AND state IN ('ITEMS', 'ITEMS_HELD')")) {
+            statement.setString(1, account.toString());
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next();
+            }
+        }
     }
 
     /**
      * After a settlement whose outcome is not known: waits for it to end, then marks the payment for a refund if
-     * it is still recorded. Not open means the settlement was saved after all.
+     * it is still open. Not open means the settlement was saved after all, unless staff decided meanwhile.
      */
     public <R> Settlement<R> cancelPayment(UUID id, NewAccount key) throws SQLException {
         return db.inTransaction(tx -> {
             BankAccount current = lockOrCreate(tx, key);
-            boolean open = lockPayment(tx, id);
-            if (open) {
-                markPayment(tx.connection(), id, Payment.State.REFUND);
+            Optional<Payment.State> state = lockPayment(tx, id).map(Payment::state);
+            if (state.isEmpty() || state.get().items() || state.get() == Payment.State.SETTLED) {
+                return new Settlement<>(false, state.isPresent() && state.get() == Payment.State.SETTLED, current, null);
             }
-            return new Settlement<>(open, current, null);
+            markPayment(tx.connection(), id, Payment.State.REFUND);
+            return new Settlement<>(true, false, current, null);
         });
     }
 
     /**
-     * A change that records its payment, written at most once however often it is asked for: open means the payment
-     * is recorded, by this call or by an earlier one that got no answer.
+     * Takes back an upgrade whose items could not be taken, at most once however often it is asked for, and marks its
+     * payment for a refund. When the rule turns it down the payment is left to staff.
      */
-    public <R> Settlement<R> changeWithPayment(UUID id, NewAccount key, Rule<R> rule) throws SQLException {
+    public <R> Settlement<R> undoUpgrade(UUID id, NewAccount key, Rule<R> rule) throws SQLException {
         return db.inTransaction(tx -> {
             BankAccount current = lockOrCreate(tx, key);
-            if (lockPayment(tx, id)) {
-                return new Settlement<>(true, current, null);
+            Optional<Payment.State> state = lockPayment(tx, id).map(Payment::state);
+            if (state.isEmpty() || state.get() == Payment.State.SETTLED) {
+                return new Settlement<>(false, true, current, null);
+            }
+            if (!state.get().items()) {
+                return new Settlement<>(true, false, current, null);
             }
             Change<R> change = apply(tx, rule.decide(current));
-            return new Settlement<>(change.written(), change.written() ? change.account() : current, change);
+            markPayment(tx.connection(), id, change.written() ? Payment.State.REFUND : Payment.State.ITEMS_HELD);
+            return new Settlement<>(true, false, change.written() ? change.account() : current, change);
         });
+    }
+
+    /**
+     * Writes a decision about a payment that its own server did not finish. Not open when the payment is gone or in
+     * another state than the decision was made for. When the rule turns it down nothing changes.
+     */
+    public <R> Settlement<R> decidePayment(Payment seen, NewAccount key, CoopRule<R> rule) throws SQLException {
+        return db.inTransaction(tx -> {
+            BankAccount current = lockOrCreate(tx, key);
+            if (lockPayment(tx, seen.id()).filter(row -> row.state() == seen.state()).isEmpty()) {
+                return new Settlement<>(false, false, current, null);
+            }
+            Change<R> change = apply(tx, decide(tx, key, current, rule));
+            if (!change.written()) {
+                return new Settlement<>(true, false, current, change);
+            }
+            finish(tx, seen);
+            return new Settlement<>(true, false, change.account(), change);
+        });
+    }
+
+    /** Nothing is missing. False when the payment is gone or in another state than the decision was made for. */
+    public boolean decidePaymentClosed(Payment seen) throws SQLException {
+        return db.inTransaction(tx -> {
+            if (lockPayment(tx, seen.id()).filter(row -> row.state() == seen.state()).isEmpty()) {
+                return false;
+            }
+            finish(tx, seen);
+            return true;
+        });
+    }
+
+    private static void finish(Tx tx, Payment payment) throws SQLException {
+        if (payment.state().running()) {
+            markPayment(tx.connection(), payment.id(), Payment.State.SETTLED);
+        } else {
+            deletePayment(tx.connection(), payment.id());
+        }
+    }
+
+    // --- servers on this database. The database's clock, so the servers' own clocks don't matter.
+
+    private String now() {
+        return mysql() ? "UNIX_TIMESTAMP()" : "CAST(strftime('%s', 'now') AS INTEGER)";
+    }
+
+    /**
+     * Says that this server is running. run is new at every start.
+     *
+     * @return false when another run has used the same id since this one's last call
+     */
+    public boolean beat(String server, String run, boolean first) throws SQLException {
+        return db.inTransaction(tx -> {
+            String known = null;
+            try (PreparedStatement statement = tx.connection().prepareStatement(
+                    "SELECT run FROM bank_servers WHERE id = ?" + tx.dialect().forUpdate())) {
+                statement.setString(1, server);
+                try (ResultSet row = statement.executeQuery()) {
+                    if (row.next()) {
+                        known = row.getString(1);
+                    }
+                }
+            }
+            try (PreparedStatement statement = tx.connection().prepareStatement(
+                    "REPLACE INTO bank_servers (id, run, last_seen) VALUES (?, ?, " + now() + ")")) {
+                statement.setString(1, server);
+                statement.setString(2, run);
+                statement.executeUpdate();
+            }
+            return first || known == null || known.equals(run);
+        });
+    }
+
+    /** Whether any other server used this database within the last days. */
+    public boolean sharedWithOthers(String server, int days) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT 1 FROM bank_servers WHERE id <> ? AND last_seen >= " + now() + " - ?")) {
+            statement.setString(1, server);
+            statement.setLong(2, days * 86_400L);
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next();
+            }
+        }
+    }
+
+    public boolean serverSeenWithin(String server, long seconds) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT 1 FROM bank_servers WHERE id = ? AND last_seen >= " + now() + " - ?")) {
+            statement.setString(1, server);
+            statement.setLong(2, seconds);
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next();
+            }
+        }
+    }
+
+    /** Servers and staff decisions nobody has needed for 30 days. */
+    public void prunePaymentRecords() throws SQLException {
+        long keep = 30 * 86_400L;
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM bank_servers WHERE last_seen < " + now() + " - " + keep);
+            statement.executeUpdate("DELETE FROM bank_payments WHERE state = 'SETTLED' AND created_at < " + now() + " - " + keep);
+        }
     }
 
     /** Flags of the built-in anti-abuse check, oldest first. */

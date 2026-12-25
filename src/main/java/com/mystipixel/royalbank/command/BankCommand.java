@@ -488,6 +488,15 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
         messages.send(sender, "admin.payments.header", "count", String.valueOf(payments.size()));
         long now = Instant.now().getEpochSecond();
         for (Payment payment : payments) {
+            if (payment.state().items()) {
+                messages.send(sender, "admin.payments.line-items",
+                        "id", payment.id().toString().substring(0, 8),
+                        "player", payment.playerName(),
+                        "amount", bankService.money(payment.amount()),
+                        "minutes", String.valueOf(Math.max(0L, (now - payment.createdAt()) / 60L)));
+                noteOtherServer(sender, payment);
+                continue;
+            }
             double before = payment.purseBefore();
             // the purse if this payment is all that happened to it and the money is missing, and if it is not
             double missing = payment.kind().fromPurse() ? before - payment.amount() : before;
@@ -500,8 +509,15 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
                     "purse", bankService.purseOf(payment).map(bankService::money).orElse("?"),
                     "purse_missing", bankService.money(missing),
                     "purse_complete", bankService.money(missing + payment.amount()));
+            noteOtherServer(sender, payment);
         }
         messages.send(sender, "admin.payments.usage");
+    }
+
+    private void noteOtherServer(CommandSender sender, Payment payment) {
+        if (bankService.runsElsewhere(payment)) {
+            messages.send(sender, "admin.payments.line-other-server");
+        }
     }
 
     private void handleAdminFlags(CommandSender sender, String[] args) {
