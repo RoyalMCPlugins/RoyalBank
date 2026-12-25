@@ -552,7 +552,7 @@ class PursePaymentsTest {
         Server other = new Server(folder.resolve("on-top"));
         needsItem(other);
         other.threads.run(other.service.loadAccount(steve));
-        assertEquals("upgrade.refunded", ((OperationResult) other.threads.run(other.start(Action.UPGRADE))).key());
+        assertEquals("upgrade.earlier-unfinished", ((OperationResult) other.threads.run(other.start(Action.UPGRADE))).key());
         other.threads.settle();
         server.downAfter = Integer.MAX_VALUE;
         server.service.retryPayments();
@@ -588,6 +588,45 @@ class PursePaymentsTest {
         assertTrue(server.database.sharedWithOthers("there", 7));
         server.database.prunePaymentRecords();
         assertTrue(server.database.sharedWithOthers("there", 7));
+    }
+
+    // the first beat of a start got no answer; the row is still the last run's
+    @Test
+    void aLateFirstBeatIsNotAnotherServer() throws Exception {
+        Server server = server("late-beat");
+        check(server);
+        server.database.beat("here", "last run", true);
+        server.down = true;
+        server.service.beat();
+        server.threads.settle();
+        server.down = false;
+        server.service.beat();
+        server.threads.settle();
+        server.service.beat();
+        server.threads.settle();
+        assertTrue(judgesByItself(server));
+
+        server.database.beat("here", "a copy", false);
+        server.service.beat();
+        server.threads.settle();
+        assertFalse(judgesByItself(server), "two servers with one id");
+    }
+
+    private boolean judgesByItself(Server server) throws Exception {
+        server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.DEPOSIT,
+                Payment.State.OPEN, 300.0, PURSE, "TestCoins", 1L));
+        check(server);
+        return server.database.openPayments().isEmpty();
+    }
+
+    @Test
+    void anUpgradeThatCostsOnlyItemsIsDroppedWhenItWasNeverSaved() throws Exception {
+        Server server = server("only-items");
+        server.database.beat("there", "run", true);
+        server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.UPGRADE,
+                Payment.State.OPEN, 0.0, PURSE, "TestCoins", 1L).withLevels(1, 2));
+        assertEquals(0, check(server));
+        assertEquals(List.of(), server.database.openPayments());
     }
 
     @Test

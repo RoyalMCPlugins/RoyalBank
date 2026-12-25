@@ -91,8 +91,9 @@ admin:
     # {purse} is the purse now. If nothing else changed it, {purse_missing} means the money is missing and
     # {purse_complete} means the player has it.
     line: "&f{id} &e{player} &7{type} &f{amount} &8({minutes}m ago) &7Purse now &f{purse}&7. Missing at &f{purse_missing}&7, fine at &f{purse_complete}"
-    # An upgrade that was saved, while nobody knows whether its items were taken.
-    line-items: "&f{id} &e{player} &7upgrade for &f{amount} &8({minutes}m ago) &7Were its items taken? &fclose&7 = yes, &fbank&7 = no: the level goes back and the money goes into the bank"
+    # An upgrade that was saved, while nobody knows whether its items were taken. On a server with profiles the
+    # player has to be on the profile that was upgraded when the level goes back.
+    line-items: "&f{id} &e{player} &7upgrade for &f{amount} &8({minutes}m ago) &7Were its items taken? &fclose&7 = yes, &fbank&7 = no: the level of the profile in use goes back and the money goes into the bank"
     line-other-server: "&8  Another server started this one. Decide only when that server is stopped for good."
     usage: "&7/bank admin payments <id> bank &8= put the money into the bank&7, /bank admin payments <id> close &8= nothing is missing"
     empty: "&aNo unfinished payments."
@@ -186,6 +187,8 @@ upgrade:
   not-enough-money: "&cYou need {cost} &cto upgrade."
   missing-items: "&cMissing upgrade items: &f{items}"
   failed: "&cUpgrade payment failed: {reason}"
+  # An earlier upgrade of this account was saved, but its items are not settled yet.
+  earlier-unfinished: "&cThe last upgrade of this account is not finished yet, so your money was refunded. If this stays, ask staff to look at /bank admin payments."
   refunded: "&cUpgrade could not be saved. Your money was refunded; please try again."
   needs-staff: "&cUpgrade could not be saved and your payment needs staff attention. Please contact an admin."
   success: "&aYour bank was upgraded to &e{level_name}&a!"

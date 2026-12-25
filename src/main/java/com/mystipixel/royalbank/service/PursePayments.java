@@ -58,8 +58,13 @@ final class PursePayments {
      * @param saved the account has it; result is then what the rule returned
      * @param result also the rule's when it turned the money down; null when the database failed
      * @param refunded for a charge that was not saved: whether the purse has its money back
+     * @param earlierUpgrade not saved because an earlier upgrade of the account may still be taken back
      */
-    record Settled<R>(boolean saved, BankAccount account, R result, boolean refunded) {
+    record Settled<R>(boolean saved, BankAccount account, R result, boolean refunded, boolean earlierUpgrade) {
+
+        Settled(boolean saved, BankAccount account, R result, boolean refunded) {
+            this(saved, account, result, refunded, false);
+        }
     }
 
     /** Paid says whether the purse took the money; empty when that is not known. */
@@ -87,6 +92,7 @@ final class PursePayments {
     private final String run = UUID.randomUUID().toString();
     private String server = "server";
     private boolean seen;
+    private boolean beating;
     private boolean sameIdElsewhere;
     private final Map<UUID, Retry> retries = new LinkedHashMap<>();
     private int waitingForStaff;
@@ -179,12 +185,13 @@ final class PursePayments {
                 return orLater(payment, charge.blocking(), blocking -> giveUp(charge, key, decided, then, blocking));
             }
             if (!settlement.open()) {
-                return closedElsewhere(payment);
+                return CompletableFuture.completedFuture(closedElsewhere(payment));
             }
             if (settlement.change().written()) {
                 return then.apply(new Settled<>(true, settlement.account(), settlement.change().result(), false));
             }
-            return then.apply(new Settled<>(false, settlement.account(), settlement.change().result(), refund(charge)));
+            return then.apply(new Settled<>(false, settlement.account(), settlement.change().result(), refund(charge),
+                    settlement.change().result() == null));
         }).thenCompose(result -> result);
     }
 
@@ -199,22 +206,22 @@ final class PursePayments {
                     }
                     CompletableFuture<OperationResult> answer;
                     if (settlement.byStaff()) {
-                        answer = closedElsewhere(payment);
+                        answer = CompletableFuture.completedFuture(closedElsewhere(payment));
                     } else if (settlement.open()) {
                         answer = then.apply(new Settled<>(false, settlement.account(), null, refund(charge)));
                     } else if (decided.get() != null && decided.get().written()) {
                         answer = then.apply(new Settled<>(true, settlement.account(), decided.get().result(), false));
                     } else {
-                        answer = closedElsewhere(payment);
+                        answer = CompletableFuture.completedFuture(closedElsewhere(payment));
                     }
                     return answer.thenApply(Optional::of);
                 }).thenCompose(result -> result);
     }
 
     // staff closed it while it was waiting for the database
-    private CompletableFuture<OperationResult> closedElsewhere(Payment payment) {
+    private OperationResult closedElsewhere(Payment payment) {
         logger.warning("The " + describe(payment) + " was closed by staff before it was finished; nothing more is done with it.");
-        return CompletableFuture.completedFuture(OperationResult.fail("payment.held", "amount", money.apply(payment.amount())));
+        return OperationResult.fail("payment.held", "amount", money.apply(payment.amount()));
     }
 
     /** Gives a payment marked REFUND back to the purse. False when the purse did not take it. */
@@ -261,6 +268,9 @@ final class PursePayments {
             if (failure != null) {
                 return Optional.empty();
             }
+            if (settlement.byStaff()) {
+                return Optional.of(closedElsewhere(payment));
+            }
             if (settlement.open() && !settlement.change().written()) {
                 logger.severe("RoyalBank: the " + describe(payment) + " did not reach the purse and could not be put back."
                         + " See /bank admin payments.");
@@ -285,7 +295,7 @@ final class PursePayments {
                 return CompletableFuture.completedFuture(Optional.<OperationResult>empty());
             }
             if (!settlement.open()) {
-                return closedElsewhere(payment).thenApply(Optional::of);
+                return CompletableFuture.completedFuture(Optional.of(closedElsewhere(payment)));
             }
             boolean refused = settlement.change() != null && !settlement.change().written();
             if (refused) {
@@ -404,7 +414,7 @@ final class PursePayments {
                 database.sharedWithOthers(serverId, SHARED_DAYS))).thenCompose(found -> {
             List<Payment> payments = found.payments();
             List<Seen> seen = payments.stream().filter(payment -> payment.server().equals(serverId))
-                    .map(payment -> new Seen(payment, found.shared() || payment.createdAt() + INTERRUPTED_WITHIN_SECONDS < aliveUntil
+                    .map(payment -> new Seen(payment, payment.amount() > 0.0 && (found.shared() || payment.createdAt() + INTERRUPTED_WITHIN_SECONDS < aliveUntil)
                             ? Payment.Verdict.UNCLEAR : judge(payment))).toList();
             int others = (int) payments.stream().filter(payment -> !payment.server().equals(serverId)
                     && payment.createdAt() <= now - LISTED_AFTER_SECONDS).count();
@@ -455,7 +465,7 @@ final class PursePayments {
     private void holdForStaff(List<Payment> payments) throws SQLException {
         for (Payment payment : payments) {
             if (payment.state().running()) {
-                database.markPayment(payment.id(), held(payment).state());
+                database.markPayment(payment, held(payment).state());
             }
         }
     }
@@ -542,15 +552,30 @@ final class PursePayments {
 
     /** Tells the other servers on this database that this one runs. Every few seconds, from {@link #checkLeftBehind} on. */
     void beat() {
+        // a database that is away is reported by whoever needs it; beats must not queue up behind it
+        if (beating) {
+            return;
+        }
+        beating = true;
         boolean first = !seen;
-        seen = true;
-        db.run(false, "tell other servers that this one runs", () -> database.beat(server, run, first)).thenAccept(alone -> {
-            if (!alone && !sameIdElsewhere) {
+        db.run(false, "tell other servers that this one runs", () -> {
+            try {
+                return Optional.of(database.beat(server, run, first));
+            } catch (SQLException e) {
+                return Optional.<Boolean>empty();
+            }
+        }).whenComplete((alone, failure) -> {
+            beating = false;
+            if (failure != null || alone.isEmpty()) {
+                return;
+            }
+            seen = true;
+            if (!alone.get() && !sameIdElsewhere) {
                 sameIdElsewhere = true;
                 logger.severe("RoyalBank: another running server has the same server-id.txt. Stop one of them, delete that file"
                         + " from its plugins/RoyalBank folder and start it again.");
             }
-        }).exceptionally(failure -> null);
+        });
     }
 
     /** The player's purse now, for staff to compare; empty when the economy cannot say. */

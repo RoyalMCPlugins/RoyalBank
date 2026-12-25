@@ -668,6 +668,9 @@ public final class BankService implements Listener, RoyalBankAPI {
         if (!settled.refunded()) {
             return new OperationResult(false, needsStaffKey, Map.of());
         }
+        if (settled.earlierUpgrade()) {
+            return OperationResult.fail("upgrade.earlier-unfinished");
+        }
         return settled.result() == null ? new OperationResult(false, refundedKey, Map.of()) : settled.result().result();
     }
 

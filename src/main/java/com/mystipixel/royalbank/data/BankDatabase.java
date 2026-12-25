@@ -399,6 +399,17 @@ public final class BankDatabase {
         }
     }
 
+    /** Nothing when the payment is in another state by now. */
+    public void markPayment(Payment seen, Payment.State state) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("UPDATE bank_payments SET state = ? WHERE id = ? AND state = ?")) {
+            statement.setString(1, state.name());
+            statement.setString(2, seen.id().toString());
+            statement.setString(3, seen.state().name());
+            statement.executeUpdate();
+        }
+    }
+
     private static Optional<Payment> lockPayment(Tx tx, UUID id) throws SQLException {
         try (PreparedStatement statement = tx.connection().prepareStatement(
                 "SELECT * FROM bank_payments WHERE id = ?" + tx.dialect().forUpdate())) {
@@ -508,7 +519,8 @@ public final class BankDatabase {
             if (state.isEmpty() || state.get() == Payment.State.SETTLED) {
                 return new Settlement<>(false, true, current, null);
             }
-            if (!state.get().items()) {
+            // undone before, without an answer
+            if (state.get() == Payment.State.REFUND || state.get() == Payment.State.OWED) {
                 return new Settlement<>(true, false, current, null);
             }
             Change<R> change = apply(tx, rule.decide(current));
