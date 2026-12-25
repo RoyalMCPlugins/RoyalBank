@@ -8,8 +8,7 @@ Part of a suite with [RoyalAuctions](https://github.com/RoyalMCPlugins/RoyalAuct
 
 ## Requirements
 
-- Paper 26.2 or newer (Java 25)
-- Java 21 (build target)
+- Paper 26.2 or newer, which needs Java 25
 - Vault
 - A Vault-compatible economy plugin
 - Optional: EcoItems or another PDC-tagged custom item plugin
@@ -19,12 +18,11 @@ Part of a suite with [RoyalAuctions](https://github.com/RoyalMCPlugins/RoyalAuct
 
 ## Install
 
-1. Build or download `RoyalBank.jar`.
-2. Put the shaded jar in your server `plugins/` folder.
-3. Do not install `original-RoyalBank.jar`.
-4. Restart the server.
-5. Edit generated files under `plugins/RoyalBank/`.
-6. Run `/bank reload` after config/message/GUI edits.
+1. Download `RoyalBank.jar`.
+2. Put it in your server's `plugins/` folder, together with Vault and an economy plugin.
+3. Restart the server.
+4. Edit the generated files under `plugins/RoyalBank/`.
+5. Run `/bank reload` after config/message/GUI edits.
 
 ## Commands
 
@@ -96,6 +94,9 @@ A `config.yml` that is not valid YAML stops RoyalBank at startup, and `/bank rel
 and names the file and line. New settings from an update are added to `config.yml` with their comments at startup,
 after a backup (`config.yml.bak-<time>`); nothing is ever added under `levels`. A broken `messages.yml` or menu
 file runs on the default texts until it is fixed.
+
+Several servers can share one MySQL database. Each needs its own `plugins/RoyalBank/server-id.txt`, which RoyalBank
+creates; when you copy a server folder, delete that file from the copy. Update all of these servers together.
 
 `storage.type` is `SQLITE`, `MYSQL` or `MARIADB`; anything else is an error.
 

@@ -10,9 +10,15 @@ import java.util.UUID;
  * @param account the account it is paid into or out of
  * @param purseBefore the player's purse just before the payment
  * @param economy the name of the Vault economy the purse belongs to
+ * @param levelFrom with levelTo: an upgrade that also costs items, taken after it is saved; both 0 for anything else
  */
 public record Payment(UUID id, String server, UUID account, UUID player, String playerName, Kind kind, State state,
-                      double amount, double purseBefore, String economy, long createdAt) {
+                      double amount, double purseBefore, String economy, long createdAt, int levelFrom, int levelTo) {
+
+    public Payment(UUID id, String server, UUID account, UUID player, String playerName, Kind kind, State state,
+                   double amount, double purseBefore, String economy, long createdAt) {
+        this(id, server, account, player, playerName, kind, state, amount, purseBefore, economy, createdAt, 0, 0);
+    }
 
     public enum Kind {
         DEPOSIT(true, false), UPGRADE(true, false), SHARED_DEPOSIT(true, true), SHARED_UPGRADE(true, true),
@@ -34,25 +40,46 @@ public record Payment(UUID id, String server, UUID account, UUID player, String 
         public boolean shared() {
             return shared;
         }
+
+        public boolean upgrade() {
+            return this == UPGRADE || this == SHARED_UPGRADE;
+        }
     }
 
     /**
      * REFUND: the account did not take the money, so the purse gets it back. OWED: the purse refused that refund.
-     * HELD: nobody can tell from here where the money is. OWED and HELD are for staff only.
+     * HELD: nobody can tell from here where the money is. ITEMS: the upgrade is saved, its items are not taken yet;
+     * ITEMS_HELD: nobody can tell whether they were. OWED, HELD and ITEMS_HELD are for staff only.
+     * SETTLED: staff decided while the server that started it may still be working on it; the row tells that server.
      */
-    public enum State { OPEN, REFUND, OWED, HELD }
+    public enum State {
+        OPEN, REFUND, OWED, HELD, ITEMS, ITEMS_HELD, SETTLED;
+
+        /** The server that started it goes on with it by itself. */
+        public boolean running() {
+            return this == OPEN || this == REFUND || this == ITEMS;
+        }
+
+        public boolean items() {
+            return this == ITEMS || this == ITEMS_HELD;
+        }
+    }
 
     /** What a purse seen after a restart says about a payment the server never finished. */
     public enum Verdict { NOTHING_MISSING, MISSING, UNCLEAR }
 
     public Payment withAmount(double newAmount) {
-        return new Payment(id, server, account, player, playerName, kind, state, newAmount, purseBefore, economy, createdAt);
+        return new Payment(id, server, account, player, playerName, kind, state, newAmount, purseBefore, economy, createdAt,
+                levelFrom, levelTo);
     }
 
-    /** A second payment that gives the first one back. */
-    public Payment refund() {
-        return new Payment(UUID.randomUUID(), server, account, player, playerName, kind, State.REFUND, amount, purseBefore,
-                economy, createdAt);
+    public Payment withState(State newState) {
+        return new Payment(id, server, account, player, playerName, kind, newState, amount, purseBefore, economy, createdAt,
+                levelFrom, levelTo);
+    }
+
+    public Payment withLevels(int from, int to) {
+        return new Payment(id, server, account, player, playerName, kind, state, amount, purseBefore, economy, createdAt, from, to);
     }
 
     /**
@@ -60,6 +87,9 @@ public record Payment(UUID id, String server, UUID account, UUID player, String 
      * either way purse and bank then add up to what the player had before the payment.
      */
     public Verdict judge(double purseNow, String economyNow) {
+        if (state.items()) {
+            return Verdict.UNCLEAR;
+        }
         if (amount <= 0.0) {
             return Verdict.NOTHING_MISSING;
         }

@@ -93,6 +93,7 @@ class PursePaymentsTest {
         volatile int allowed = Integer.MAX_VALUE;
         volatile boolean stuck;
         volatile boolean down;
+        volatile int downAfter = Integer.MAX_VALUE;
         volatile int loseCommit = -1;
 
         Server(Path data) {
@@ -124,7 +125,7 @@ class PursePaymentsTest {
                 if (!method.equals("getConnection")) {
                     return null;
                 }
-                if (down) {
+                if (down || connections >= downAfter) {
                     throw new SQLException("database is down");
                 }
                 if (connections >= allowed) {
@@ -383,10 +384,11 @@ class PursePaymentsTest {
         server.database.openPayment(odd);
         assertEquals(1, check(server));
         assertEquals(BANK, server.stored(STEVE), 1e-9);
-        assertEquals(odd.id(), server.threads.run(server.service.unfinishedPayments()).getFirst().id());
+        Payment held = server.threads.run(server.service.unfinishedPayments()).getFirst();
+        assertEquals(odd.withState(Payment.State.HELD), held);
 
-        assertTrue(server.threads.run(server.service.finishPayment(odd, true, "Admin")).success());
-        assertEquals("admin.payments.gone", server.threads.run(server.service.finishPayment(odd, true, "Admin")).key());
+        assertTrue(server.threads.run(server.service.finishPayment(held, true, "Admin")).success());
+        assertEquals("admin.payments.gone", server.threads.run(server.service.finishPayment(held, true, "Admin")).key());
         assertEquals(BANK + 300.0, server.stored(STEVE), 1e-9, "paid once");
     }
 
@@ -483,6 +485,191 @@ class PursePaymentsTest {
         assertEquals(1, server.database.openPayments().size());
     }
 
+    // needs no amount, so it is there at first; after the save the player is not
+    private void itemsAreGoneAfterTheSave(Server server) {
+        needsItem(server);
+        bukkit.when(() -> Bukkit.getPlayer(STEVE)).thenReturn(null);
+    }
+
+    private static void needsItem(Server server) {
+        BankLevel withItem = new BankLevel(2, "Gold Account", 20_000.0, 2.0, 1_000.0, 300.0,
+                List.of(new ItemRequirement(RequirementType.VANILLA, Material.GOLD_BLOCK, null, 0)), GOLD.interestTranches());
+        when(server.levels.getNextLevel(1)).thenReturn(Optional.of(withItem));
+        when(server.levels.getNextLevel(2)).thenReturn(Optional.of(
+                new BankLevel(3, "Third Account", 30_000.0, 2.0, 1_000.0, 100.0, List.of(), GOLD.interestTranches())));
+    }
+
+    // the database is away from the save on; which connections: record, settle, undo
+    private Server upgradeThatWaitsForItsUndo(String name) throws Exception {
+        Server server = server(name);
+        check(server);
+        server.connections = 0;
+        itemsAreGoneAfterTheSave(server);
+        server.downAfter = 2;
+        assertEquals("payment.pending", ((OperationResult) server.threads.run(server.start(Action.UPGRADE))).key());
+        return server;
+    }
+
+    @Test
+    void anUpgradeWhoseItemsAreTakenLeavesNoRecord() throws Exception {
+        Server server = server("items");
+        needsItem(server);
+        assertTrue(((OperationResult) server.threads.run(server.start(Action.UPGRADE))).success());
+        server.threads.settle();
+        assertEquals(List.of(), server.database.openPayments());
+        assertEquals(2, server.database.getAccount(STEVE).orElseThrow().level());
+        assertEquals(PURSE - 300.0, purse, 1e-9);
+    }
+
+    @Test
+    void anUpgradeWithoutItsItemsIsKeptForStaffOverARestart() throws Exception {
+        for (boolean back : List.of(true, false)) {
+            Server server = upgradeThatWaitsForItsUndo("items-" + back);
+            purse = PURSE - 300.0;
+            Server next = new Server(folder.resolve("items-" + back));
+            assertEquals(1, check(next));
+            Payment left = next.threads.run(next.service.unfinishedPayments()).getFirst();
+            assertEquals(Payment.State.ITEMS_HELD, left.state());
+            assertTrue(next.threads.run(next.service.finishPayment(left, back, "Admin")).success());
+            BankAccount account = next.database.getAccount(STEVE).orElseThrow();
+            assertEquals(back ? 1 : 2, account.level());
+            assertEquals(back ? BANK + 300.0 : BANK, account.balance(), 1e-9);
+            assertEquals(List.of(), next.database.openPayments());
+            // the first server comes back to it after all
+            server.downAfter = Integer.MAX_VALUE;
+            server.service.retryPayments();
+            server.threads.settle();
+            assertEquals(PURSE - 300.0, purse, 1e-9);
+            assertEquals(account.level(), next.database.getAccount(STEVE).orElseThrow().level());
+            purse = PURSE;
+            bukkit.when(() -> Bukkit.getPlayer(STEVE)).thenReturn(steve);
+        }
+    }
+
+    @Test
+    void noOtherUpgradeGoesOnTopOfOneThatMayBeTakenBack() throws Exception {
+        Server server = upgradeThatWaitsForItsUndo("on-top");
+        Server other = new Server(folder.resolve("on-top"));
+        needsItem(other);
+        other.threads.run(other.service.loadAccount(steve));
+        assertEquals("upgrade.earlier-unfinished", ((OperationResult) other.threads.run(other.start(Action.UPGRADE))).key());
+        other.threads.settle();
+        server.downAfter = Integer.MAX_VALUE;
+        server.service.retryPayments();
+        server.threads.settle();
+        assertEquals(1, server.database.getAccount(STEVE).orElseThrow().level());
+        assertEquals(PURSE, purse, 1e-9);
+        assertEquals(List.of(), server.database.openPayments());
+    }
+
+    @Test
+    void aPurseOtherServersMayUseIsNotCompared() throws Exception {
+        for (Payment.Kind kind : List.of(Payment.Kind.DEPOSIT, Payment.Kind.WITHDRAW)) {
+            Server server = server("shared-" + kind);
+            server.database.beat("there", "run", true);
+            server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", kind,
+                    Payment.State.OPEN, 300.0, kind.fromPurse() ? PURSE + 300.0 : PURSE, "TestCoins", 1L));
+            assertEquals(1, check(server));
+            assertEquals(BANK, server.stored(STEVE), 1e-9);
+        }
+    }
+
+    @Test
+    void aServerNoticesAnotherWithItsId() throws Exception {
+        Server server = server("same-id");
+        assertTrue(server.database.beat("here", "a", true));
+        assertTrue(server.database.beat("here", "a", false));
+        assertFalse(server.database.sharedWithOthers("here", 7));
+        assertTrue(server.database.beat("here", "b", true), "a restart looks like this");
+        assertFalse(server.database.beat("here", "a", false));
+        assertFalse(server.database.beat("here", "b", false));
+        assertTrue(server.database.serverSeenWithin("here", 60));
+        assertFalse(server.database.serverSeenWithin("there", 60));
+        assertTrue(server.database.sharedWithOthers("there", 7));
+        server.database.prunePaymentRecords();
+        assertTrue(server.database.sharedWithOthers("there", 7));
+    }
+
+    // the first beat of a start got no answer; the row is still the last run's
+    @Test
+    void aLateFirstBeatIsNotAnotherServer() throws Exception {
+        Server server = server("late-beat");
+        check(server);
+        server.database.beat("here", "last run", true);
+        server.down = true;
+        server.service.beat();
+        server.threads.settle();
+        server.down = false;
+        server.service.beat();
+        server.threads.settle();
+        server.service.beat();
+        server.threads.settle();
+        assertTrue(judgesByItself(server));
+
+        server.database.beat("here", "a copy", false);
+        server.service.beat();
+        server.threads.settle();
+        assertFalse(judgesByItself(server), "two servers with one id");
+    }
+
+    private boolean judgesByItself(Server server) throws Exception {
+        server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.DEPOSIT,
+                Payment.State.OPEN, 300.0, PURSE, "TestCoins", 1L));
+        check(server);
+        return server.database.openPayments().isEmpty();
+    }
+
+    @Test
+    void anUpgradeThatCostsOnlyItemsIsDroppedWhenItWasNeverSaved() throws Exception {
+        Server server = server("only-items");
+        server.database.beat("there", "run", true);
+        server.database.openPayment(new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.UPGRADE,
+                Payment.State.OPEN, 0.0, PURSE, "TestCoins", 1L).withLevels(1, 2));
+        assertEquals(0, check(server));
+        assertEquals(List.of(), server.database.openPayments());
+    }
+
+    @Test
+    void staffLeaveARunningServersPaymentsAlone() throws Exception {
+        Server server = server("alive");
+        check(server);
+        Payment running = new Payment(UUID.randomUUID(), "there", STEVE, STEVE, "Steve", Payment.Kind.DEPOSIT,
+                Payment.State.REFUND, 300.0, PURSE, "TestCoins", 1L);
+        server.database.openPayment(running);
+        server.database.beat("there", "run", true);
+        for (boolean intoBank : List.of(true, false)) {
+            assertEquals("admin.payments.other-server", server.threads.run(server.service.finishPayment(running, intoBank, "Admin")).key());
+        }
+        server.database.markPayment(running.id(), Payment.State.HELD);
+        assertTrue(server.threads.run(server.service.finishPayment(running.withState(Payment.State.HELD), true, "Admin")).success());
+        assertEquals(BANK + 300.0, server.stored(STEVE), 1e-9);
+    }
+
+    // staff decided on another server while this one could not reach the database
+    @Test
+    void aServerThatComesBackKeepsToStaffsDecision() throws Exception {
+        for (Action action : List.of(Action.DEPOSIT, Action.UPGRADE)) {
+            purse = PURSE;
+            Server server = server("back-" + action);
+            check(server);
+            server.connections = 0;
+            server.downAfter = 1;
+            assertEquals("payment.pending", ((OperationResult) server.threads.run(server.start(action))).key());
+            Server other = new Server(folder.resolve("back-" + action));
+            other.threads.run(other.service.checkUnfinishedPayments("there", 0L, Runnable::run));
+            Payment left = other.database.openPayments().getFirst();
+            assertTrue(other.threads.run(other.service.finishPayment(left, true, "Admin")).success());
+            server.downAfter = Integer.MAX_VALUE;
+            server.service.retryPayments();
+            server.threads.settle();
+            BankAccount account = other.database.getAccount(STEVE).orElseThrow();
+            assertEquals(BANK + 300.0, account.balance(), 1e-9);
+            assertEquals(1, account.level());
+            assertEquals(PURSE - 300.0, purse, 1e-9);
+            assertEquals(List.of(), other.database.openPayments());
+        }
+    }
+
     @Test
     void anEmptyPurseProvesNothing() {
         Payment all = new Payment(UUID.randomUUID(), "here", STEVE, STEVE, "Steve", Payment.Kind.DEPOSIT, Payment.State.OPEN,
@@ -509,11 +696,7 @@ class PursePaymentsTest {
         for (int lost = 0; lost <= 5; lost++) {
             purse = PURSE;
             Server server = server("undo-" + lost);
-            // needs no amount, so it is there at first; after the save the player is not
-            BankLevel withItem = new BankLevel(2, "Gold Account", 20_000.0, 2.0, 1_000.0, 300.0,
-                    List.of(new ItemRequirement(RequirementType.VANILLA, Material.GOLD_BLOCK, null, 0)), GOLD.interestTranches());
-            when(server.levels.getNextLevel(1)).thenReturn(Optional.of(withItem));
-            bukkit.when(() -> Bukkit.getPlayer(STEVE)).thenReturn(null);
+            itemsAreGoneAfterTheSave(server);
             server.loseCommit = lost;
             CompletableFuture<?> upgrade = server.start(Action.UPGRADE);
             server.threads.run(upgrade);

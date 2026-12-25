@@ -284,12 +284,16 @@ public final class RoyalBankPlugin extends JavaPlugin {
                     + " unfinished are not looked at. See /bank admin payments.", exception);
             return;
         }
-        long wait = database.type() == BankDatabase.Type.MYSQL ? 20L * 60 : 1L;
+        boolean mysql = database.type() == BankDatabase.Type.MYSQL;
+        long wait = mysql ? 20L * 60 : 1L;
         // the file's time tells the next start when this server last ran
         File heartbeat = new File(getDataFolder(), ServerId.FILE_NAME);
         getServer().getScheduler().runTaskTimer(this, () -> heartbeat.setLastModified(System.currentTimeMillis()), 1L, 20L);
         getServer().getScheduler().runTask(this, () -> bankService.checkUnfinishedPayments(serverId, lastAlive,
                 work -> getServer().getScheduler().runTaskLater(this, work, wait)));
+        if (mysql) {
+            getServer().getScheduler().runTaskTimer(this, bankService::beat, 2L, 20L * 10);
+        }
     }
 
     private void cleanUp() {
