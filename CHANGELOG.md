@@ -1,3 +1,32 @@
+## 2026.52.1 - 2026-12-25
+
+### Before you update
+- Back up `plugins/RoyalBank/` and your database. The update only adds new tables, so you can go back to 2026.52.0 if you need to.
+- Servers that share one MySQL database have to be stopped and updated together.
+- Each server now has its own `plugins/RoyalBank/server-id.txt`, made by the plugin. If you copy a server folder to make a new server, delete this file in the copy.
+- New settings are added to your `config.yml` with their comments, after a backup.
+
+### Features
+- **Players can lose coins from their purse when they die** (`death-loss.enabled`). Off by default. Coins in the bank are safe.
+- Set the loss with `percent` (default `50.0`), `safe-amount` and `max-loss`. You can also choose `disabled-worlds` and `protection-items` that prevent the loss. The item is used up, unless you set `consume-protection-item: false`.
+- Players with `royalbank.deathloss.bypass` lose nothing. Nobody has it by default, not even operators.
+- If another plugin already takes money on death, use only one of the two.
+- Payments between the purse and the bank are recorded until both sides are done. If the plugin cannot tell how a payment ended, it waits for staff. Staff see a message when they join, and the console shows it too.
+- `/bank admin payments` lists the waiting payments. Finish one with `/bank admin payments <id> <bank|close>`.
+- `/bank admin view <player>` opens a player's bank to look at, also when the player is offline. Nothing can be changed there.
+- Messages and menus support hex colours, written as `&#RRGGBB`.
+
+### Fixes
+- Coins stay correct after a crash or a server stop.
+- Without EconGuard, warnings from the built-in check are kept until staff clear them.
+- Old history and old transfer notices are cleaned once a day, not only at startup.
+- Login to MySQL 8 works without a `properties` line.
+
+### Not tested
+- MariaDB. We tested with MySQL 8.4.
+- An EcoItems item as a protection item for `death-loss`.
+- Economy plugins that only use whole numbers.
+
 ## 2026.52.0 - 2026-12-24
 
 ### Before you update
