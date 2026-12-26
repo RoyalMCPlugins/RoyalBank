@@ -19,11 +19,17 @@ softdepend:
   - EcoBits
   - RoyalEconomy
   - RoyalMayors
+  # first, so that it is known whether players use its bank instead of this one
+  - RoyalSkyblock
 commands:
   bank:
     description: RoyalBank player banking command.
     usage: /bank [balance|deposit|withdraw|transfer|upgrade|interest|top|reload|admin]
     aliases: [royalbank, rb]
+  royalbankadmin:
+    description: RoyalBank staff commands, also when another plugin has taken /bank.
+    usage: /royalbankadmin <subcommand>
+    permission: royalbank.admin
 permissions:
   royalbank.use:
     default: true

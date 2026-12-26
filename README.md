@@ -58,6 +58,9 @@ Admin commands:
 /bank admin payments [id] [bank|close]
 ```
 
+`/royalbankadmin` is the same as `/bank admin`, for servers where another plugin has taken `/bank`. Next to RoyalSkyblock
+it has [commands of its own](#royalskyblock).
+
 ## Permissions
 
 ```text
@@ -162,6 +165,45 @@ the main thread, in `com.mystipixel.royalbank.api.event`:
 A listener that wants to move more money for the same player must do it a tick later; until the action that fired the
 event ends, the bank answers `general.busy`. Use `swapAccountAsync` to switch a player between profiles.
 
+## RoyalSkyblock
+
+RoyalSkyblock has its own bank, with an account for every profile and one for every coop. Use one or the other. On a
+server with RoyalSkyblock, RoyalBank closes by itself: no accounts, interest, transfers, upgrades, menus, leaderboard,
+placeholders, API or loss on death. Players use RoyalSkyblock's `/bank`. Without RoyalSkyblock nothing of this applies.
+
+**Old balances move to the Skyblock bank.** Each player's balance goes to their oldest own profile that is not Ironman,
+the next time they are on it. They get a message.
+- A player who only has Ironman profiles, or is only on somebody else's coop, keeps the money in RoyalBank until they have
+  another profile.
+- If the Skyblock bank is full, the rest waits and follows when there is room.
+- Bank levels, interest, history and shared accounts of other plugins are not moved.
+- Every balance arrives once, also when a server crashes halfway.
+- RoyalBank copies its data before the first move: `bank.db.before-profiles`, or tables ending in `_before_profiles` on MySQL.
+  Don't put that copy back once balances have moved: they would exist twice.
+- If you go back to an older RoyalBank, money that was on its way is not shown until you update again.
+- The RoyalSkyblock version must be able to take balances. The console says so if you have to update it.
+
+**Servers that share one MySQL database.** Update and restart all of them. If one of them has no RoyalSkyblock and its bank
+is open, balances are not moved by themselves, because they may belong to that server. Update such a server and start it first; one with
+RoyalBank 2026.52.0 or older is not noticed. Better: give it a database of its own.
+
+Staff commands (`royalbank.admin`):
+
+```text
+/royalbankadmin status
+/royalbankadmin balances [page]
+/royalbankadmin move <player|all>
+/royalbankadmin waiting [id] [again|close]
+/royalbankadmin payments [id] [pay|close]
+/royalbankadmin confirm-removal
+/royalbankadmin reload
+```
+
+**Removing RoyalSkyblock.** If RoyalSkyblock is missing at a start, RoyalBank stays closed, so that a failed start does not
+mix up the profiles' money. If you removed it for good, run `/royalbankadmin confirm-removal` and restart. RoyalBank then
+opens again for all players. Money that is in the Skyblock bank stays there. Balances that were still on their way are listed
+by `/royalbankadmin waiting` and can be put back.
+
 ## Interest & bonuses
 
 - Interest is **claim-driven**. With `interest.auto-pay: true` it is also claimed for online players when their
@@ -175,7 +217,7 @@ event ends, the bank answers `general.busy`. Use `swapAccountAsync` to switch a 
   in the bank earns exactly as before. Money moved in just before a claim earns nothing, so passing
   one bankroll between accounts, or depositing just before a claim and withdrawing after, no longer
   earns extra interest. When the lowest balance earned nothing but the bank now holds money, the
-  claim starts a new period for that money and uses up the cooldown. A RoyalSkyblock profile switch
+  claim starts a new period for that money and uses up the cooldown. A profile switch through the API
   sets the lowest balance to the switched-in balance.
 - `settings.max-daily-interest.amount` caps each claim; the cooldown governs how often a claim can
   happen. Set the amount negative for no global cap. A per-level `max-interest` of `0` disables
