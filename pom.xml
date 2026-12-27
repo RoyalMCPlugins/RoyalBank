@@ -26,10 +26,6 @@
             <url>https://raw.githubusercontent.com/RoyalMCPlugins/royal-common/maven</url>
         </repository>
         <repository>
-            <id>royal-common-dev</id>
-            <url>https://raw.githubusercontent.com/RoyalMCPlugins/royal-common/maven-dev</url>
-        </repository>
-        <repository>
             <id>jitpack.io</id>
             <url>https://jitpack.io</url>
         </repository>
@@ -80,12 +76,12 @@
         <dependency>
             <groupId>com.github.joogiebear</groupId>
             <artifactId>royal-common</artifactId>
-            <version>2026.52.0-dev.10</version>
+            <version>2026.52.2</version>
         </dependency>
         <dependency>
             <groupId>com.github.joogiebear</groupId>
             <artifactId>royal-common</artifactId>
-            <version>2026.52.0-dev.10</version>
+            <version>2026.52.2</version>
             <classifier>tests</classifier>
             <scope>test</scope>
         </dependency>
