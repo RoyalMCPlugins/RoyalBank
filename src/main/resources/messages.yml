@@ -125,6 +125,65 @@ amount:
   too-small: "&cAmount must be at least {minimum}."
   invalid: "&cThat is not a safe valid number. Minimum: {minimum}. &7Tip: use k/m/b/t, e.g. &f5m&7 = 5,000,000."
 
+# On a server with RoyalSkyblock, whose own bank is the one players use. RoyalBank is closed there and pays each
+# player's old balance into their Skyblock bank.
+skyblock:
+  # /rb and /royalbank
+  use-skyblock-bank: "&eThe bank has moved: use &f/bank&e."
+  closed: "&cThe bank is closed right now. Please tell an admin."
+  paid: "&a{amount} &afrom your old bank account is now in your Skyblock bank."
+  bank-full: "&e{amount} &efrom your old bank account does not fit into your Skyblock bank. It is safe and follows when there is room."
+  other-profile: "&e{amount} &efrom your old bank account waits for your profile &f{profile}&e. Switch to it to get it."
+  no-profile-yet: "&eThe money from your old bank account is safe, but it can't go to an Ironman profile or to a coop of somebody else. You get it on the first other profile you create."
+  staff:
+    usage:
+      - "&eRoyalBank next to RoyalSkyblock:"
+      - "&7/royalbankadmin status"
+      - "&7/royalbankadmin balances [page] &8= who still has money in RoyalBank"
+      - "&7/royalbankadmin move <player|all> &8= move it to the Skyblock bank"
+      - "&7/royalbankadmin waiting [id] [again|close] &8= money on its way there"
+      - "&7/royalbankadmin payments [id] [pay|close] &8= old payments that were never finished"
+      - "&7/royalbankadmin confirm-removal &8= RoyalSkyblock is gone for good"
+      - "&7/royalbankadmin reload &8= read messages.yml again"
+    status-closed: "&aRoyalSkyblock runs, so players use its bank and RoyalBank is closed."
+    status-too-old: "&cRoyalBank is closed, but this RoyalSkyblock is too old to take old balances. Update RoyalSkyblock."
+    status-missing: "&cRoyalBank is closed because this server uses RoyalSkyblock, which is not running. If you removed it for good: &f/royalbankadmin confirm-removal"
+    totals: "&7Still in RoyalBank: &f{old_amount} &7({old_count} players). On its way: &f{waiting_amount} &7({waiting_count})."
+    no-balances: "&aNobody has money in RoyalBank here."
+    balances-header: "&eStill in RoyalBank:"
+    balances-line: "&e{player} &f{amount} &8{uuid}"
+    more: "&7More: &f{command}"
+    unknown-player: "&cNo known player '{player}'. Use the id from /royalbankadmin balances."
+    done: "&aDone."
+    changed: "&cThis changed meanwhile. List it again."
+    failed: "&cThat did not work. Check the console."
+    reloaded: "&amessages.yml reloaded."
+    removal-confirmed: "&aWritten down for all Royal plugins. Restart the server: RoyalBank then opens again. Money that is already in the Skyblock bank does not come back."
+    removal-refused: "&cRoyalSkyblock is still on this server. Remove its jar and restart first."
+    move:
+      moved: "&aThe balance of {player} is on its way. It arrives when they are on the profile it goes to."
+      nothing: "&eThere is no money of {player} in RoyalBank."
+      no-profile: "&e{player} has no profile of their own that can take it. Nothing was moved."
+      busy: "&eSomething is being moved right now. Try again in a moment."
+      not-now: "&cThis needs a running and up to date RoyalSkyblock."
+      confirm-all: "&eThis moves every balance in this database to Skyblock, also those of a server without RoyalSkyblock that shares it. Make a backup, then type &f/royalbankadmin move all confirm"
+      started: "&eMoving all balances. You get a message when it is done."
+      finished: "&aMoved {moved} balances. {left} stay in RoyalBank for now."
+    waiting:
+      header: "&eOn the way to the Skyblock bank ({count}):"
+      line: "&f{id} &e{player} &f{amount} &8profile {profile}"
+      line-asked: "&8  RoyalSkyblock was asked to take it and did not answer yet, so it may be in the bank already."
+      empty: "&aNo money is on its way."
+      gone: "&cNothing on its way starts with that id, or it arrived meanwhile."
+      usage: "&7/royalbankadmin waiting <id> again &8= the server that worked on it is gone, go on with it here&7, /royalbankadmin waiting <id> close &8= it arrived"
+      usage-open: "&7/royalbankadmin waiting <id> bank &8= put it back into the bank&7, /royalbankadmin waiting <id> close &8= it arrived in the Skyblock bank"
+      confirm-pay: "&cThe Skyblock bank may have {player}'s {amount} &calready (profile {profile}). Check there first if you can: if it is and that bank is not the one of this server, it would exist twice. If not: &f{command}"
+      confirm-close: "&c{player} will not get this {amount}&c. If that is right: &f{command}"
+    payments:
+      # {purse} is the purse before the payment. The purses of profiles are separate, so it is only a hint.
+      line: "&f{id} &e{player} &7{type} &f{amount} &8({minutes}m ago) &7Purse before: &f{purse}"
+      usage: "&7/royalbankadmin payments <id> pay &8= the money is missing, pay it into the Skyblock bank&7, /royalbankadmin payments <id> close &8= nothing is missing"
+
 # Payments between purse and bank that could not be finished at once.
 payment:
   pending: "&eThe bank did not answer. Your {amount} &eis safe and is put right within a minute or so."
@@ -223,8 +282,8 @@ interest:
   needs-staff: "&cInterest could not be saved and your balance needs staff attention. Please contact an admin."
   paid-to-purse: "&aDaily interest paid to your wallet: &e{amount}"
 
-# Errors returned to plugins that run a shared bank through the RoyalBank API (e.g. RoyalSkyblock coop
-# banks). Errors not listed here use the deposit/withdraw/upgrade keys above.
+# Errors returned to plugins that run a shared bank through the RoyalBank API.
+# Errors not listed here use the deposit/withdraw/upgrade keys above.
 account:
   # The bank account could not be read (database down or slow). Nothing was changed.
   unavailable: "&cYour bank is unavailable right now. Please try again in a moment."
@@ -308,6 +367,7 @@ notes:
   interest-reverted: "Daily interest to purse not paid"
   # Money from a payment that was not finished when the server stopped.
   recovered: "Unfinished payment put into the bank"
+  from-skyblock: "Balance not moved to the Skyblock bank"
   # Wraps every admin note below. {staff} is who ran the command.
   admin-by: "{note} by {staff}"
   admin-set-balance: "Admin set balance"

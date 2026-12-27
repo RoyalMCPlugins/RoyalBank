@@ -1,5 +1,6 @@
-# Shared accounts: coop balances owned by an id rather than a player, used through the RoyalBankAPI
-# (e.g. RoyalSkyblock coop banks).
+# RoyalSkyblock has its own bank. On a server with it RoyalBank stays closed; see "RoyalSkyblock" in the README.
+
+# Shared accounts: balances owned by an id rather than a player, used by other plugins through the RoyalBankAPI.
 shared-accounts:
   # Maximum a single shared account can hold, below its level's max-balance. -1 = only the level's limit.
   max-balance: -1.0

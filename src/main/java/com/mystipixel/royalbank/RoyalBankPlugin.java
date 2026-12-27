@@ -1,6 +1,8 @@
 package com.mystipixel.royalbank;
 
 import com.mystipixel.royalbank.command.BankCommand;
+import com.mystipixel.royalbank.command.SkyblockStaffCommand;
+import com.mystipixel.royalbank.service.BalanceMover;
 import com.mystipixel.royalbank.service.BalanceRefresher;
 import com.mystipixel.royalbank.service.BankService;
 import com.mystipixel.royalbank.service.DeathLoss;
@@ -12,11 +14,14 @@ import com.mystipixel.royalbank.gui.BankGui;
 import com.mystipixel.royalbank.gui.TextInput;
 import com.mystipixel.royalbank.hooks.EconGuardAuditSink;
 import com.mystipixel.royalbank.hooks.RoyalBankPlaceholderExpansion;
+import com.mystipixel.royalbank.hooks.SkyblockBank;
 import com.mystipixel.royalbank.hooks.VaultHook;
 import com.mystipixel.royalbank.message.MessageManager;
+import com.mystipixel.royalbank.util.Text;
 import com.mystipixel.royalcommon.config.BadYamlException;
 import com.mystipixel.royalcommon.config.ConfigFile;
 import com.mystipixel.royalcommon.config.MissingKeys;
+import com.mystipixel.royalcommon.profile.ProfileScope;
 import com.mystipixel.royalcommon.storage.DbExecutor;
 import com.mystipixel.royalcommon.storage.MainQueue;
 import com.mystipixel.royalcommon.storage.ServerId;
@@ -24,11 +29,14 @@ import com.mystipixel.royalcommon.util.Startup;
 import net.milkbowl.vault.economy.Economy;
 import org.bstats.bukkit.Metrics;
 import org.bstats.charts.SimplePie;
+import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.event.server.ServiceRegisterEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
@@ -36,9 +44,11 @@ import org.bukkit.scheduler.BukkitTask;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
@@ -65,6 +75,8 @@ public final class RoyalBankPlugin extends JavaPlugin {
     private MessageManager messageManager;
     private RoyalBankPlaceholderExpansion placeholderExpansion;
     private Metrics metrics;
+    private BalanceMover balanceMover;
+    private SkyblockStaffCommand skyblockStaff;
     private boolean fullyEnabled = false;
 
     @Override
@@ -83,11 +95,6 @@ public final class RoyalBankPlugin extends JavaPlugin {
 
         this.levelManager = new LevelManager(this);
         this.levelManager.reload();
-        if (levelManager.getLevels().isEmpty()) {
-            getLogger().severe("No valid RoyalBank levels are configured. Plugin will disable.");
-            getServer().getPluginManager().disablePlugin(this);
-            return;
-        }
 
         this.database = new BankDatabase(this);
         if (!database.connect()) {
@@ -95,6 +102,40 @@ public final class RoyalBankPlugin extends JavaPlugin {
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
+
+        // every database call from here on goes through this one ordered thread
+        this.mainQueue = MainQueue.bukkit(this);
+        this.dbExecutor = new DbExecutor(getName(), mainQueue, getLogger());
+        int startingLevel = levelManager.getStartingLevel();
+        dbExecutor.submit("migrate shared bank accounts", () -> database.migrateSharedAccountsToPlayerBanks(startingLevel));
+        this.balanceMover = new BalanceMover(database, new SkyblockBank.OnServer(this), dbExecutor, messageManager, getLogger(),
+                serverId(), amount -> Text.money(amount, getConfig().getString("settings.currency-symbol", "$")),
+                ProfileScope.builder(this));
+        this.skyblockStaff = new SkyblockStaffCommand(balanceMover, messageManager, getLogger());
+        try {
+            balanceMover.start();
+        } catch (SQLException | IOException exception) {
+            Startup.fail(this, "Could not start", exception);
+            return;
+        }
+        if (!balanceMover.bankIsOpen()) {
+            stayClosed();
+            return;
+        }
+
+        if (levelManager.getLevels().isEmpty()) {
+            getLogger().severe("No valid RoyalBank levels are configured. Plugin will disable.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+        getServer().getPluginManager().registerEvents(new SkyblockWatcher(), this);
+        balanceMover.totals().thenAccept(totals -> {
+            if (totals.waiting().count() > 0) {
+                getLogger().warning(balanceMover.amount(totals.waiting().amount()) + " of players' old balances never reached"
+                        + " the Skyblock bank. If RoyalSkyblock was removed from every server on this database, put it back"
+                        + " with /royalbankadmin waiting.");
+            }
+        });
 
         // the economy provider (EssentialsX, CMI, an EcoBits currency) can register after we enable,
         // so wait for it instead of disabling
@@ -143,12 +184,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
         }
         fullyEnabled = true;
 
-        // every database call after connect() goes through this one ordered thread
-        this.mainQueue = MainQueue.bukkit(this);
-        this.dbExecutor = new DbExecutor(getName(), mainQueue, getLogger());
         this.bankService = new BankService(this, database, levelManager, vaultHook, messageManager, dbExecutor);
-        int startingLevel = levelManager.getStartingLevel();
-        dbExecutor.submit("migrate shared bank accounts", () -> database.migrateSharedAccountsToPlayerBanks(startingLevel));
         getServer().getServicesManager().register(
                 com.mystipixel.royalbank.api.RoyalBankAPI.class, bankService, this,
                 org.bukkit.plugin.ServicePriority.Normal);
@@ -166,12 +202,10 @@ public final class RoyalBankPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(deathLoss, this);
         startTimers();
 
-        BankCommand bankCommand = new BankCommand(this, bankService, levelManager, bankGui, leaderboard);
-        PluginCommand command = getCommand("bank");
-        if (command != null) {
-            command.setExecutor(bankCommand);
-            command.setTabCompleter(bankCommand);
-        }
+        BankCommand bankCommand = new BankCommand(this, bankService, levelManager, bankGui, leaderboard,
+                skyblockStaff);
+        setCommand("bank", bankCommand);
+        setCommand("royalbankadmin", bankCommand);
 
         getServer().getPluginManager().registerEvents(bankService, this);
         getServer().getPluginManager().registerEvents(bankGui, this);
@@ -185,6 +219,68 @@ public final class RoyalBankPlugin extends JavaPlugin {
         setupBalanceRefresher();
 
         getLogger().info("RoyalBank enabled with " + levelManager.getLevels().size() + " configured levels.");
+    }
+
+    private <T extends CommandExecutor & TabCompleter> void setCommand(String name, T handler) {
+        PluginCommand command = getCommand(name);
+        if (command != null) {
+            command.setExecutor(handler);
+            command.setTabCompleter(handler);
+        }
+    }
+
+    // RoyalSkyblock's bank is the one players use. No accounts, interest, transfers, menus, placeholders, API or
+    // payments from here on; only the old balances are looked after, and staff can.
+    private void stayClosed() {
+        setCommand("bank", skyblockStaff);
+        setCommand("royalbankadmin", skyblockStaff);
+        if (balanceMover.skyblockTooOld()) {
+            getLogger().severe("RoyalBank is closed because RoyalSkyblock has its own bank, but this RoyalSkyblock is too"
+                    + " old to take players' old balances. They stay in RoyalBank until you update RoyalSkyblock.");
+        } else {
+            getLogger().warning("RoyalBank is closed because RoyalSkyblock has its own bank, which players use with /bank."
+                    + " Staff command: /royalbankadmin. See \"RoyalSkyblock\" in the README.");
+        }
+        balanceMover.totals().thenAcceptAsync(totals -> {
+            if (totals.old().count() + totals.waiting().count() > 0) {
+                getLogger().info(totals.old().count() + " player(s) still have " + balanceMover.amount(totals.old().amount())
+                        + " in RoyalBank, and " + balanceMover.amount(totals.waiting().amount())
+                        + " waits to be paid into the Skyblock bank.");
+            }
+        }, mainQueue);
+        balanceMover.payments().thenAcceptAsync(payments -> {
+            if (!payments.isEmpty()) {
+                getLogger().warning(payments.size() + " bank payment(s) from before were never finished: /royalbankadmin payments");
+            }
+        }, mainQueue);
+        getServer().getScheduler().runTaskTimer(this, balanceMover::retry, 20L * 60, 20L * 60);
+        getServer().getScheduler().runTaskTimer(this, () -> dbExecutor.submit("prune payment records", () -> {
+            database.prunePaymentRecords();
+            return null;
+        }), TICKS_PER_DAY, TICKS_PER_DAY);
+    }
+
+    // a server that has no name yet still gets one per run, so that others on the database notice it
+    private String serverId() {
+        try {
+            return ServerId.resolve(null, getDataFolder().toPath());
+        } catch (IOException | IllegalArgumentException exception) {
+            getLogger().log(Level.WARNING, "Could not read or write " + ServerId.FILE_NAME, exception);
+            return UUID.randomUUID().toString();
+        }
+    }
+
+    // RoyalSkyblock loaded into a running server: its players would have two banks until the restart
+    private final class SkyblockWatcher implements Listener {
+        @EventHandler
+        public void onPluginEnable(PluginEnableEvent event) {
+            if (event.getPlugin().getName().equals("RoyalSkyblock")) {
+                getLogger().severe("RoyalSkyblock was added to the running server and has its own bank. RoyalBank switches"
+                        + " itself off; restart the server to have players' balances moved.");
+                getServer().getScheduler().runTask(RoyalBankPlugin.this,
+                        () -> getServer().getPluginManager().disablePlugin(RoyalBankPlugin.this));
+            }
+        }
     }
 
     private void tryLateEnable() {
@@ -251,6 +347,9 @@ public final class RoyalBankPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (balanceMover != null) {
+            balanceMover.stop();
+        }
         if (balanceRefresher != null) {
             balanceRefresher.stop();
         }
@@ -302,6 +401,7 @@ public final class RoyalBankPlugin extends JavaPlugin {
     }
 
     private void cleanUp() {
+        balanceMover.stillOpen();
         pruneTransactionsIfEnabled();
         bankService.pruneTransferNotices();
     }

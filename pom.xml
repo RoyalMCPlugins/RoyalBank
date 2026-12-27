@@ -76,7 +76,14 @@
         <dependency>
             <groupId>com.github.joogiebear</groupId>
             <artifactId>royal-common</artifactId>
-            <version>2026.52.1</version>
+            <version>2026.52.2</version>
+        </dependency>
+        <dependency>
+            <groupId>com.github.joogiebear</groupId>
+            <artifactId>royal-common</artifactId>
+            <version>2026.52.2</version>
+            <classifier>tests</classifier>
+            <scope>test</scope>
         </dependency>
         <!-- bStats is still shaded (relocated) into the jar; it is not a library-loader artifact. -->
         <dependency>

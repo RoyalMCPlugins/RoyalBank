@@ -18,6 +18,8 @@ import com.mystipixel.royalbank.data.BankAccount;
 import com.mystipixel.royalbank.data.BankDatabase;
 import com.mystipixel.royalbank.data.BankTransaction;
 import com.mystipixel.royalbank.data.Payment;
+import com.mystipixel.royalbank.data.WaitingBalance;
+import com.mystipixel.royalbank.data.WaitingBalances;
 import com.mystipixel.royalbank.data.CoopContribution;
 import com.mystipixel.royalbank.hooks.EcoHook;
 import com.mystipixel.royalbank.hooks.VaultHook;
@@ -571,6 +573,20 @@ public final class BankService implements Listener, RoyalBankAPI {
             }
             return settlement;
         });
+    }
+
+    /** Puts an old balance that did not reach the Skyblock bank back into the player's account. */
+    CompletableFuture<Boolean> returnWaiting(WaitingBalances balances, WaitingBalance waiting, String staff) {
+        BankDatabase.NewAccount key = new BankDatabase.NewAccount(waiting.player(), waiting.playerName(),
+                levelManager.getStartingLevel(), false);
+        String note = messages.get("notes.admin-by", "note", messages.get("notes.from-skyblock"), "staff", staff);
+        return onDb("put a waiting balance back into the bank", () -> database.returnWaiting(balances, waiting, key, note))
+                .thenApply(settlement -> {
+                    if (settlement.open()) {
+                        cacheIfOnline(settlement.account());
+                    }
+                    return settlement.open();
+                });
     }
 
     public CompletableFuture<OperationResult> deposit(Player player, double amount) {

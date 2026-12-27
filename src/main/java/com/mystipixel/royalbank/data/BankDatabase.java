@@ -194,6 +194,11 @@ public final class BankDatabase {
         return dataSource;
     }
 
+    /** For work that spans several of these tables. Database thread only. */
+    public TxRunner tx() {
+        return db;
+    }
+
     // each step checks before it changes anything: on MySQL a server that dies half way runs it again
     private void migrate() throws SQLException {
         boolean firstStart = !hasAccountsTable();
@@ -347,6 +352,7 @@ public final class BankDatabase {
                     + " run VARCHAR(36) NOT NULL, last_seen BIGINT NOT NULL)");
             statement.executeUpdate("CREATE TABLE IF NOT EXISTS bank_flags (uuid VARCHAR(36) PRIMARY KEY,"
                     + " username VARCHAR(32) NOT NULL, reason VARCHAR(255) NOT NULL, created_at BIGINT NOT NULL)");
+            WaitingBalances.createTable(statement);
         }
     }
 
@@ -550,11 +556,31 @@ public final class BankDatabase {
     /** Nothing is missing. False when the payment is gone or in another state than the decision was made for. */
     public boolean decidePaymentClosed(Payment seen) throws SQLException {
         return db.inTransaction(tx -> {
-            if (lockPayment(tx, seen.id()).filter(row -> row.state() == seen.state()).isEmpty()) {
-                return false;
+            return finishPayment(tx, seen);
+        });
+    }
+
+    boolean finishPayment(Tx tx, Payment seen) throws SQLException {
+        if (lockPayment(tx, seen.id()).filter(row -> row.state() == seen.state()).isEmpty()) {
+            return false;
+        }
+        finish(tx, seen);
+        return true;
+    }
+
+    /**
+     * Puts money that did not reach RoyalSkyblock's bank back into the account it came from. Not open when it
+     * changed since staff looked at it.
+     */
+    public Settlement<Boolean> returnWaiting(WaitingBalances balances, WaitingBalance seen, NewAccount key, String note)
+            throws SQLException {
+        return db.inTransaction(tx -> {
+            BankAccount current = lockOrCreate(tx, key);
+            if (!balances.unchanged(tx, seen) || !balances.remove(tx, seen)) {
+                return new Settlement<>(false, false, current, null);
             }
-            finish(tx, seen);
-            return true;
+            Change<Boolean> change = apply(tx, WaitingBalances.returned(current, seen, note));
+            return new Settlement<>(true, false, change.account(), change);
         });
     }
 
@@ -601,11 +627,17 @@ public final class BankDatabase {
 
     /** Whether any other server used this database within the last days. */
     public boolean sharedWithOthers(String server, int days) throws SQLException {
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(
+        try (Connection connection = dataSource.getConnection()) {
+            return otherServerSeenWithin(connection, server, days * 86_400L);
+        }
+    }
+
+    /** Whether the bank of any other server on this database has been open within the last seconds. */
+    public boolean otherServerSeenWithin(Connection connection, String server, long seconds) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
                      "SELECT 1 FROM bank_servers WHERE id <> ? AND last_seen >= " + now() + " - ?")) {
             statement.setString(1, server);
-            statement.setLong(2, days * 86_400L);
+            statement.setLong(2, seconds);
             try (ResultSet row = statement.executeQuery()) {
                 return row.next();
             }
@@ -881,6 +913,10 @@ public final class BankDatabase {
         return run(key.uuid().toString(), tx -> {
             return apply(tx, rule.decide(lockOrCreate(tx, key)));
         });
+    }
+
+    <R> Change<R> change(Tx tx, NewAccount key, Rule<R> rule) throws SQLException {
+        return apply(tx, rule.decide(lockOrCreate(tx, key)));
     }
 
     /** Two accounts, locked in uuid order so two transfers in opposite directions cannot deadlock. */

@@ -45,6 +45,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
     private final LevelManager levelManager;
     private final BankGui bankGui;
     private final Leaderboard leaderboard;
+    private final SkyblockStaffCommand skyblockStaff;
     private final MessageManager messages;
 
     // keyed by sender; expired entries are ignored
@@ -55,17 +56,19 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
     }
 
     public BankCommand(RoyalBankPlugin plugin, BankService bankService, LevelManager levelManager, BankGui bankGui,
-                       Leaderboard leaderboard) {
+                       Leaderboard leaderboard, SkyblockStaffCommand skyblockStaff) {
         this.plugin = plugin;
         this.bankService = bankService;
         this.levelManager = levelManager;
         this.bankGui = bankGui;
         this.leaderboard = leaderboard;
+        this.skyblockStaff = skyblockStaff;
         this.messages = plugin.getMessageManager();
     }
 
     @Override
-    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] typed) {
+        String[] args = asBank(command, typed);
         if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
             return handleReload(sender);
         }
@@ -107,6 +110,20 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             default -> messages.send(player, "unknown-command");
         }
         return true;
+    }
+
+    // /royalbankadmin is /bank admin under a name no other plugin takes
+    private static String[] asBank(Command command, String[] typed) {
+        if (!command.getName().equalsIgnoreCase("royalbankadmin")) {
+            return typed;
+        }
+        if (typed.length > 0 && typed[0].equalsIgnoreCase("reload")) {
+            return typed;
+        }
+        String[] args = new String[typed.length + 1];
+        args[0] = "admin";
+        System.arraycopy(typed, 0, args, 1, typed.length);
+        return args;
     }
 
     // on a shared database the cached row may be a few seconds old, so re-read it before showing it
@@ -166,6 +183,7 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
             case "flags" -> handleAdminFlags(sender, args);
             case "view" -> handleAdminView(sender, args);
             case "payments" -> handleAdminPayments(sender, args);
+            case "waiting" -> skyblockStaff.waiting(sender, Arrays.copyOfRange(args, 1, args.length), bankService);
             default -> sendAdminUsage(sender);
         }
         return true;
@@ -658,7 +676,9 @@ public final class BankCommand implements CommandExecutor, TabCompleter {
     }
 
     @Override
-    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] typed) {
+        // what is being typed right now is an argument too, so an empty one still counts
+        String[] args = asBank(command, typed);
         if (args.length == 1) {
             List<String> options = new ArrayList<>(Arrays.asList("balance", "deposit", "withdraw", "transfer", "upgrade", "interest", "info"));
             if (leaderboard.isEnabled() && sender.hasPermission("royalbank.top")) {
